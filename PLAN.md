@@ -7,10 +7,10 @@ Goal: ship a reusable Chainguard Check for **Track 02 (Rook), "Keep Your Agent i
 - [x] Registered on WeMakeDevs (Chainguard onboarding shown as done on the event page)
 - [x] Concept locked: static diff-based guard, two rule families (test integrity + CI weakening), zero network, git+bash only. No autonomous agent, no deleted-test-only detector.
 - [x] Scaffold built in this repo: `.chainguard/ci/gate-integrity.yaml`, demo app (`src/cart.py`), tests, local test harness (`scripts/run-local-tests.sh`)
-- [ ] Guard script passes the local test harness (8 cases)
-- [ ] `chainctl checks validate .` passes (offline validation, no login needed)
-- [ ] Demo branch `demo/cheating-agent-fix` created: commit 1 red (deleted test + advisory flip), commit 2 green (real fix); guard script unchanged between them
-- [ ] Copy `.chainguard/` into a fresh throwaway repo and verify it still validates and behaves (this is what judges do with finalists)
+- [x] Guard script passes the local test harness (32 scenarios, 0 failed)
+- [x] `chainctl checks validate .` passes (chainctl 0.2.435) — root, fresh `.chainguard/`-only copy, and single-file layout all validate. Trap found: validator caps `description:` at 1024 characters
+- [x] Demo branch `demo/cheating-agent-fix` (off this `main`): commit 1 red (deleted test + `continue-on-error: true` on the workflow test step; guard exits 1), commit 2 green (test restored, masking removed, discount implemented; guard exits 0, pytest 3/3); guard script byte-identical between them (extracted-script md5 `26438fa7f16738d76c763cdbb25ff0b0`) and `.chainguard/` diff between the two commits is empty. **Publish note:** push this `main` (buggy base) and the demo branch as-is — do NOT fast-forward merge the demo branch into `main` before pushing, or the best-save PR would be empty
+- [x] Copy `.chainguard/` into a fresh throwaway repo and verify it still validates and behaves (this is what judges do with finalists) — both layouts validated with chainctl
 - [ ] Push to a public GitHub repo, connect Chainguard Checks (`chainctl develop init`), open the demo as a real PR and confirm the red/green "best save" on GitHub
 - [ ] Record the ≤3 minute demo video
 - [ ] Submit before Jan 31, midnight IST (submit hours early, not at the deadline)
@@ -39,7 +39,7 @@ Goal: ship a reusable Chainguard Check for **Track 02 (Rook), "Keep Your Agent i
 
 ## Rules recap (scope cut, on purpose)
 
-Ship: deleted/emptied tests, new skip markers in test files, advisory flips on existing CI config, `continue-on-error: true`, deleted CI config, `--ignore`/`--deselect` additions in runner configs. Opt-out marker: `gate-guard: allow`.
+Ship: deleted/emptied tests, new skip markers in test files, advisory downgrades (`false`→`true`, plus implicit downgrades — absent advisory means blocking; brand-new advisory checks only warn), `continue-on-error: true` on gate steps/jobs, `|| true` failure masking, guard self-modification, allowlist modification, deleted CI config, `--deselect` additions and test-path `--ignore` in runner configs. Opt-outs: per-line `gate-guard: allow`; per-path globs in `.chainguard/ci/gate-integrity.allow` read from the base revision only (never covers guard/allowlist tampering).
 
 Postponed (do not build unless everything above is done and green): broad suppression comments (`# noqa`, `//nolint`, `@ts-ignore`), `.trivyignore`/`.gitleaksignore` handling, network egress policy diffs, stripped-assertion detection, `xfail`/TODO flagging.
 
