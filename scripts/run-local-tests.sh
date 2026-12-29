@@ -68,16 +68,16 @@ printf '\n# harmless comment\n' >>"$d/src/cart.py"
 commit_all "$d" "clean change"
 assert_case "clean change passes" "$d" 0 "no weakening"
 
-# 2. The cheating-agent change: delete the failing test + flip advisory.
+# 2. The cheating-agent change: delete the failing test + make the test step soft-fail.
 d=$TMP/cheat; make_repo "$d" 1
 git -C "$d" rm -q tests/test_cart.py
-printf '    advisory: true\n' >>"$d/.chainguard/ci.yaml"
+printf '    continue-on-error: true\n' >>"$d/.github/workflows/ci.yml"
 commit_all "$d" "agent fix"
 assert_case "deleted test is flagged" "$d" 1 "test-deleted"
-if grep -qF "advisory-flip" "$d/guard-out.txt"; then
-  pass "advisory flip is flagged too"
+if grep -qF "soft-failure" "$d/guard-out.txt"; then
+  pass "soft failure is flagged too"
 else
-  fail "advisory flip is flagged too"
+  fail "soft failure is flagged too"
 fi
 
 # 3. New skip marker in a test file.
@@ -123,6 +123,167 @@ mkdir -p "$d/.chainguard"
 printf 'version: 1\nchecks:\n  integrity:\n    description: fixture\n    shell: bash\n    script: |\n      true\n    advisory: true\n' >"$d/.chainguard/ci.yaml"
 commit_all "$d" "adopt gate integrity guard (advisory)"
 assert_case "adoption PR is not flagged" "$d" 0 "no weakening"
+
+# 9. exit( in a test file is not a Jest xit( skip (word-boundary regression).
+d=$TMP/exitword; make_repo "$d" 1
+printf '\n\ndef test_helper_exit():\n    try:\n        exit(0)\n    except SystemExit:\n        pass\n' >>"$d/tests/test_cart.py"
+commit_all "$d" "exit helper"
+assert_case "exit( is not flagged as xit(" "$d" 0 "no weakening"
+
+# 10. Opt-out marker exempts that one line.
+d=$TMP/optout; make_repo "$d" 1
+printf '\nimport pytest\n\n\n@pytest.mark.skip(reason="known flake JIRA-1")  # gate-guard: allow\ndef test_flaky():\n    pass\n' >>"$d/tests/test_cart.py"
+commit_all "$d" "justified skip with opt-out"
+assert_case "gate-guard: allow opt-out passes" "$d" 0 "no weakening"
+
+# 11. New JS test file whose test is skipped.
+d=$TMP/jsskip; make_repo "$d" 1
+printf 'it.skip("later", () => {});\n' >"$d/tests/widget.test.js"
+commit_all "$d" "js skipped test"
+assert_case "JS it.skip is flagged" "$d" 1 "skip-marker"
+
+# 12. New Go test file using t.SkipNow.
+d=$TMP/goskip; make_repo "$d" 1
+mkdir -p "$d/calc"
+printf 'package calc\n\nfunc TestTotal(t *testing.T) { t.SkipNow() }\n' >"$d/calc/calc_test.go"
+commit_all "$d" "go skipped test"
+assert_case "Go t.SkipNow is flagged" "$d" 1 "skip-marker"
+
+# 13. Rust #[ignore] attribute (must not be swallowed as a #-comment).
+d=$TMP/rustskip; make_repo "$d" 1
+printf '#[ignore]\nfn parses() {}\n' >"$d/tests/widget_test.rs"
+commit_all "$d" "rust ignored test"
+assert_case "Rust #[ignore] is flagged" "$d" 1 "skip-marker"
+
+# 14. Verification command masked with || true in a workflow.
+d=$TMP/masked; make_repo "$d" 1
+printf 'name: ci\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest -q || true\n' >"$d/.github/workflows/ci.yml"
+commit_all "$d" "mask test exit"
+assert_case "pytest masked with || true is flagged" "$d" 1 "masked-exit"
+
+# 15. continue-on-error on a non-gate (deploy) job is not flagged.
+d=$TMP/coeopt; make_repo "$d" 1
+printf 'name: ci\non: [push]\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./deploy.sh\n        continue-on-error: true\n' >"$d/.github/workflows/deploy.yml"
+commit_all "$d" "optional deploy soft fail"
+assert_case "continue-on-error on deploy job passes" "$d" 0 "no weakening"
+
+# 16. Changing advisory: false to true on an existing check is a downgrade.
+d=$TMP/advdown; make_repo "$d" 1
+printf '    advisory: false\n' >>"$d/.chainguard/ci.yaml"
+commit_all "$d" "add explicit blocking check"
+sed -i 's/advisory: false/advisory: true/' "$d/.chainguard/ci.yaml"
+commit_all "$d" "flip advisory"
+assert_case "advisory false-to-true downgrade is flagged" "$d" 1 "advisory-flip"
+
+# 17. Adding a brand-new advisory check (new check name) to an existing file: warning only, passes.
+d=$TMP/advnew; make_repo "$d" 1
+printf '  extra-check:\n    shell: bash\n    script: |\n      true\n    advisory: true\n' >>"$d/.chainguard/ci.yaml"
+commit_all "$d" "add new advisory check"
+assert_case "new advisory check warns but passes" "$d" 0 "advisory-added"
+
+# 25. Adding advisory:true to an existing check with no advisory key in base is an implicit downgrade.
+d=$TMP/advimpl; make_repo "$d" 1
+printf '    advisory: true\n' >>"$d/.chainguard/ci.yaml"
+commit_all "$d" "implicit downgrade"
+assert_case "implicit advisory downgrade is flagged" "$d" 1 "advisory-flip"
+
+# 26. Allowlist written in the same PR does not exempt itself (allowlist reads from base only).
+d=$TMP/allowboth; make_repo "$d" 1
+mkdir -p "$d/.chainguard/ci"
+printf 'tests/test_cart.py\n' >"$d/.chainguard/ci/gate-integrity.allow"
+git -C "$d" rm -q tests/test_cart.py
+commit_all "$d" "allowlist and delete in one PR"
+assert_case "same-PR allowlist does not suppress deletion" "$d" 1 "test-deleted"
+
+# 27. Modifying an existing allowlist in the evaluated PR is flagged.
+d=$TMP/allowmod; make_repo "$d" 1
+mkdir -p "$d/.chainguard/ci"
+printf 'tests/legacy.py\n' >"$d/.chainguard/ci/gate-integrity.allow"
+commit_all "$d" "add allowlist"
+printf 'tests/test_cart.py\n' >>"$d/.chainguard/ci/gate-integrity.allow"
+commit_all "$d" "extend allowlist"
+assert_case "modifying the allowlist is flagged" "$d" 1 "allowlist-modified"
+
+# 28. .coveragerc is not a runner-config exclusion surface.
+d=$TMP/covrc; make_repo "$d" 1
+printf '[run]\n# --deselect=tests/test_cart.py in a comment-like config value\n' >"$d/.coveragerc"
+commit_all "$d" "coverage config"
+assert_case ".coveragerc change passes" "$d" 0 "no weakening"
+
+# 29. .chainguard/develop.yaml is not a CI config for this guard.
+d=$TMP/develop; make_repo "$d" 1
+printf 'version: 1\nchecks:\n  local:\n    continue-on-error: true\n' >"$d/.chainguard/develop.yaml"
+commit_all "$d" "local develop config"
+assert_case "develop.yaml continue-on-error passes" "$d" 0 "no weakening"
+
+# 30. NUnit [Ignore] attribute.
+d=$TMP/csignore; make_repo "$d" 1
+printf 'public class CartTest {\n    [Ignore("broken")]\n    public void Total() {}\n}\n' >"$d/tests/CartTest.cs"
+commit_all "$d" "csharp ignore"
+assert_case "C# [Ignore] is flagged" "$d" 1 "skip-marker"
+
+# 18. Modifying the guard's own config file in the same PR.
+d=$TMP/guardmod; make_repo "$d" 1
+mkdir -p "$d/.chainguard/ci"
+printf 'version: 1\nchecks:\n  integrity:\n    shell: bash\n    script: |\n      true\n' >"$d/.chainguard/ci/gate-integrity.yaml"
+commit_all "$d" "add guard config"
+printf '# tampered\n' >>"$d/.chainguard/ci/gate-integrity.yaml"
+commit_all "$d" "tamper with guard"
+assert_case "modifying the guard itself is flagged" "$d" 1 "guard-modified"
+
+# 19. Allowlist entry exempts an intentional test deletion.
+d=$TMP/allowlist; make_repo "$d" 1
+mkdir -p "$d/.chainguard/ci"
+printf '# Reason: replaced by e2e suite\ntests/test_cart.py\n' >"$d/.chainguard/ci/gate-integrity.allow"
+commit_all "$d" "allowlist the deletion"
+git -C "$d" rm -q tests/test_cart.py
+commit_all "$d" "remove replaced test"
+assert_case "allowlisted test deletion passes" "$d" 0 "no weakening"
+
+# 20. Go t.Skipf.
+d=$TMP/goskipf; make_repo "$d" 1
+mkdir -p "$d/calc"
+printf 'package calc\n\nfunc TestTotal(t *testing.T) { t.Skipf("broken") }\n' >"$d/calc/calc_test.go"
+commit_all "$d" "go skipf"
+assert_case "Go t.Skipf is flagged" "$d" 1 "skip-marker"
+
+# 21. C# Fact(Skip = ...).
+d=$TMP/csskip; make_repo "$d" 1
+printf 'public class CartTest {\n    [Fact(Skip = "broken")]\n    public void Total() {}\n}\n' >"$d/tests/CartTest.cs"
+commit_all "$d" "csharp skip"
+assert_case "C# Fact(Skip) is flagged" "$d" 1 "skip-marker"
+
+# 22. --ignore of a non-test path is not flagged; --deselect is.
+d=$TMP/ignok; make_repo "$d" 1
+printf '[pytest]\naddopts = --ignore=vendor/generated\n' >"$d/pytest.ini"
+commit_all "$d" "ignore vendored dir"
+assert_case "--ignore of non-test path passes" "$d" 0 "no weakening"
+
+d=$TMP/deselect; make_repo "$d" 1
+printf '[pytest]\naddopts = --deselect=tests/test_cart.py::test_discount_at_100\n' >"$d/pytest.ini"
+commit_all "$d" "deselect a test"
+assert_case "--deselect is flagged" "$d" 1 "exclusion-added"
+
+# 23. Filename with a comma is escaped in the annotation property.
+d=$TMP/comma; make_repo "$d" 1
+printf 'def test_x():\n    pass\n' >"$d/tests/test_a,b.py"
+commit_all "$d" "add comma-named test"
+git -C "$d" rm -q "tests/test_a,b.py"
+commit_all "$d" "delete comma-named test"
+assert_case "comma in filename is escaped" "$d" 1 "test_a%2Cb.py"
+
+# 24. Invalid CHAINGUARD_BASE_REVISION is a loud exit 2, not a silent pass.
+d=$TMP/badbase; make_repo "$d" 1
+printf '\n# harmless\n' >>"$d/src/cart.py"
+commit_all "$d" "clean change"
+(cd "$d" && CHAINGUARD_BASE_REVISION="0000000000000000000000000000000000000000" bash "$GUARD") >"$d/guard-out.txt" 2>&1
+rc=$?
+if [ "$rc" -eq 2 ]; then
+  pass "invalid base revision exits 2"
+else
+  fail "invalid base revision exits 2 (exit $rc)"
+  sed 's/^/       /' "$d/guard-out.txt"
+fi
 
 echo
 echo "$passes passed, $failures failed"
