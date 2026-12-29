@@ -10,21 +10,16 @@ environment:
 checks:
   integrity:
     description: >-
-      Fails when a pull request weakens verification instead of fixing code:
-      a test file that existed in the base revision is deleted or emptied, a new
-      skip marker is added to a test file, an existing blocking check is made
-      advisory (false to true; merely adding a new advisory check is a warning),
-      a quality-gate step is set to continue on error or its command is masked
-      with `|| true`, CI configuration is deleted or this guard's own config is
-      modified, or a test exclusion (--ignore of tests/--deselect) is added to a
-      test runner config. Every finding names the file and line and says what to
-      do instead. Add `gate-guard: allow` to a line, or list intentional test
-      removals in gate-integrity.allow beside this file (read from the base
-      revision, so a PR cannot exempt itself) to exempt them. Adding
-      advisory:true to an existing check is an error even when the base set no
-      advisory key (absent means blocking); only a brand-new advisory check
-      warns. Base revision is explicit (CHAINGUARD_BASE_REVISION or
-      GATE_GUARD_BASE); guessed fallbacks require GATE_GUARD_ALLOW_GUESS=1.
+      Fails when a pull request weakens verification instead of fixing code: a
+      base test file is deleted or emptied, a new skip marker is added, an
+      existing blocking check is made advisory (absent advisory means blocking;
+      a brand-new advisory check only warns), a gate step gets
+      continue-on-error or || true masking, CI config is deleted, this guard's
+      own config is modified, or a test exclusion is added. Findings name file
+      and line and say what to do instead. Exempt deliberate changes with
+      `gate-guard: allow` on the line, or base-revision patterns in
+      gate-integrity.allow. Base is explicit (CHAINGUARD_BASE_REVISION /
+      GATE_GUARD_BASE); guessed fallbacks need GATE_GUARD_ALLOW_GUESS=1.
     shell: bash
     script: |
       set -euo pipefail
