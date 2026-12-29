@@ -11,7 +11,7 @@ Goal: ship a reusable Chainguard Check for **Track 02 (Rook), "Keep Your Agent i
 - [x] `chainctl checks validate .` passes (chainctl 0.2.435) — root, fresh `.chainguard/`-only copy, and single-file layout all validate. Trap found: validator caps `description:` at 1024 characters
 - [x] Demo branch `demo/cheating-agent-fix` (off this `main`): commit 1 red (deleted test + `continue-on-error: true` on the workflow test step; guard exits 1), commit 2 green (test restored, masking removed, discount implemented; guard exits 0, pytest 3/3); guard script byte-identical between them (extracted-script md5 `26438fa7f16738d76c763cdbb25ff0b0`) and `.chainguard/` diff between the two commits is empty. **Publish note:** push this `main` (buggy base) and the demo branch as-is — do NOT fast-forward merge the demo branch into `main` before pushing, or the best-save PR would be empty
 - [x] Copy `.chainguard/` into a fresh throwaway repo and verify it still validates and behaves (this is what judges do with finalists) — both layouts validated with chainctl
-- [ ] Push to a public GitHub repo, connect Chainguard Checks (`chainctl develop init`), open the demo as a real PR and confirm the red/green "best save" on GitHub
+- [x] Push to a public GitHub repo, connect Chainguard Checks (`chainctl develop init`), open the demo as a real PR and confirm the red/green "best save" on GitHub — done: https://github.com/DhanushPillay/greenwash (org `greenwash`), PR #1 shows Chainguard presubmit fail on the cheat commit and pass on the fix; the demo workflow installs pytest so the Actions test step genuinely runs
 - [ ] Record the ≤3 minute demo video
 - [ ] Submit before Jan 31, midnight IST (submit hours early, not at the deadline)
 
