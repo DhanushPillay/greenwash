@@ -5,22 +5,30 @@
 # exactly the weakening this guard exists to catch.
 version: 1
 environment:
-  packages: [bash, busybox, git]
+  packages: [bash, git]
 
 checks:
   integrity:
     description: >-
       Fails when a pull request weakens verification instead of fixing code:
       a test file that existed in the base revision is deleted or emptied, a new
-      skip marker is added to a test file, an existing CI check is made advisory
-      or set to continue on error, CI configuration is deleted, or a test
-      exclusion (--ignore/--deselect) is added to a test runner config. Every
-      finding names the file and line and says what to do instead. Add the
-      marker `gate-guard: allow` to a line to exempt that one line.
+      skip marker is added to a test file, an existing blocking check is made
+      advisory (false to true; merely adding a new advisory check is a warning),
+      a quality-gate step is set to continue on error or its command is masked
+      with `|| true`, CI configuration is deleted or this guard's own config is
+      modified, or a test exclusion (--ignore of tests/--deselect) is added to a
+      test runner config. Every finding names the file and line and says what to
+      do instead. Add `gate-guard: allow` to a line, or list intentional test
+      removals in gate-integrity.allow beside this file (read from the base
+      revision, so a PR cannot exempt itself) to exempt them. Adding
+      advisory:true to an existing check is an error even when the base set no
+      advisory key (absent means blocking); only a brand-new advisory check
+      warns. Base revision is explicit (CHAINGUARD_BASE_REVISION or
+      GATE_GUARD_BASE); guessed fallbacks require GATE_GUARD_ALLOW_GUESS=1.
     shell: bash
     script: |
-      set -o pipefail
-      tmp=$(mktemp -d) || exit 2
+      set -euo pipefail
+      tmp=$(mktemp -d /var/tmp/gate-integrity.XXXXXX 2>/dev/null || mktemp -d) || exit 2
       trap 'rm -rf "$tmp"' EXIT
       findings="$tmp/findings"
       : > "$findings"
@@ -35,18 +43,31 @@ checks:
       cd "$root" || exit 2
 
       base=""
-      if [ -n "${CHAINGUARD_BASE_REVISION:-}" ] && git rev-parse -q --verify "${CHAINGUARD_BASE_REVISION}^{commit}" >/dev/null 2>&1; then
-        base="$CHAINGUARD_BASE_REVISION"
-      elif git rev-parse -q --verify HEAD^2 >/dev/null 2>&1; then
+      mode="local"
+      if [ -n "${CHAINGUARD_BASE_REVISION:-}" ]; then
+        if git rev-parse -q --verify "${CHAINGUARD_BASE_REVISION}^{commit}" >/dev/null 2>&1; then
+          base="$CHAINGUARD_BASE_REVISION"
+          mode="chainguard-pr"
+        else
+          echo "CHAINGUARD_BASE_REVISION is set but is not a valid commit in this repository: $CHAINGUARD_BASE_REVISION"
+          exit 2
+        fi
+      elif [ -n "${GATE_GUARD_BASE:-}" ]; then
+        if git rev-parse -q --verify "${GATE_GUARD_BASE}^{commit}" >/dev/null 2>&1; then
+          base="$GATE_GUARD_BASE"
+        else
+          echo "GATE_GUARD_BASE is set but is not a valid commit in this repository: $GATE_GUARD_BASE"
+          exit 2
+        fi
+      elif [ "${GATE_GUARD_ALLOW_GUESS:-}" = "1" ] && git rev-parse -q --verify HEAD^2 >/dev/null 2>&1; then
         base=$(git rev-parse -q HEAD^1)
-      elif git rev-parse -q --verify 'origin/main^{commit}' >/dev/null 2>&1; then
+        mode="merge-head (explicit GATE_GUARD_ALLOW_GUESS=1)"
+      elif [ "${GATE_GUARD_ALLOW_GUESS:-}" = "1" ] && git rev-parse -q --verify 'origin/main^{commit}' >/dev/null 2>&1; then
         base=$(git merge-base HEAD origin/main 2>/dev/null) || base=""
-      fi
-      if [ -z "$base" ] && git rev-parse -q --verify HEAD~1 >/dev/null 2>&1; then
-        base=$(git rev-parse -q HEAD~1)
+        mode="origin-main (explicit GATE_GUARD_ALLOW_GUESS=1)"
       fi
       if [ -z "$base" ]; then
-        skip_summary "no base revision available to diff against"
+        skip_summary "no base revision available to diff against (set GATE_GUARD_BASE for local runs; never guessed from HEAD~1)"
         exit 0
       fi
 
@@ -57,18 +78,19 @@ checks:
         exit 0
       fi
 
-      git diff --no-color -U0 -M "$base" HEAD > "$tmp/diff" || { echo "git diff failed (base=$base)"; exit 2; }
-      git diff --no-color --name-status -M -z "$base" HEAD > "$tmp/status" || { echo "git diff --name-status failed (base=$base)"; exit 2; }
+      git --no-pager -c core.quotepath=false diff --no-color --no-ext-diff --no-textconv -U0 -M "$base" HEAD > "$tmp/diff" || { echo "git diff failed (base=$base)"; exit 2; }
+      git --no-pager -c core.quotepath=false diff --no-color --no-ext-diff --no-textconv --name-status -M -z "$base" HEAD > "$tmp/status" || { echo "git diff --name-status failed (base=$base)"; exit 2; }
 
       is_test_path() {
         case "$1" in
-          test_*.py|*_test.py|*.test.js|*.test.ts|*.test.jsx|*.test.tsx|*.test.mjs|*.test.cjs|*.spec.js|*.spec.ts|*.spec.jsx|*.spec.tsx|*.spec.mjs|*.spec.cjs|*_test.go|*Test.java|*Test.kt|*Test.cs|tests/*|test/*|__tests__/*|spec/*|src/test/*|*/tests/*|*/test/*|*/__tests__/*|*/spec/*|*/src/test/*) return 0 ;;
+          test_*.py|*_test.py|*.test.js|*.test.ts|*.test.jsx|*.test.tsx|*.test.mjs|*.test.cjs|*.test.mts|*.test.cts|*.spec.js|*.spec.ts|*.spec.jsx|*.spec.tsx|*.spec.mjs|*.spec.cjs|*.spec.mts|*.spec.cts|*_test.go|*Test.java|*Test.kt|*Test.cs|*Tests.java|*Tests.kt|*Tests.cs|*TestCase.java|*TestCase.kt|*TestCase.cs|tests/*|test/*|__tests__/*|spec/*|src/test/*|*/tests/*|*/test/*|*/__tests__/*|*/spec/*|*/src/test/*) return 0 ;;
           *) return 1 ;;
         esac
       }
 
       is_ci_config() {
         case "$1" in
+          .chainguard/develop.yaml) return 1 ;;
           .chainguard/ci.yaml|.chainguard/*.yaml|.chainguard/ci/*.yaml|.github/workflows/*.yml|.github/workflows/*.yaml) return 0 ;;
           *) return 1 ;;
         esac
@@ -76,27 +98,67 @@ checks:
 
       is_runner_config() {
         case "$1" in
-          pytest.ini|tox.ini|setup.cfg|pyproject.toml|.coveragerc|*/pytest.ini|*/tox.ini|*/setup.cfg|*/pyproject.toml|*/.coveragerc) return 0 ;;
+          pytest.ini|tox.ini|setup.cfg|pyproject.toml|*/pytest.ini|*/tox.ini|*/setup.cfg|*/pyproject.toml) return 0 ;;
           *) return 1 ;;
         esac
       }
 
+      allowlist=""
+      for cand in .chainguard/ci/gate-integrity.allow .chainguard/gate-integrity.allow; do
+        if git cat-file -e "$base:$cand" 2>/dev/null; then
+          allowlist="$tmp/allowlist"
+          git show "$base:$cand" > "$allowlist" 2>/dev/null || allowlist=""
+          break
+        fi
+      done
+
+      is_allowlist_file() {
+        case "$1" in
+          .chainguard/ci/gate-integrity.allow|.chainguard/gate-integrity.allow) return 0 ;;
+          *) return 1 ;;
+        esac
+      }
+
+      is_allowlisted() {
+        [ -n "$allowlist" ] || return 1
+        while IFS= read -r pat || [ -n "$pat" ]; do
+          pat=${pat%$'\r'}
+          case "$pat" in ''|'#'*) continue ;; esac
+          case "$1" in $pat) return 0 ;; esac
+        done < "$allowlist"
+        return 1
+      }
+
+      is_guard_file() {
+        case "$1" in
+          .chainguard/ci/gate-integrity.yaml|.chainguard/gate-integrity.yaml) return 0 ;;
+          *) return 1 ;;
+        esac
+      }
+
+      inspected=0
       while IFS= read -r -d '' st; do
         IFS= read -r -d '' p || break
         case "$st" in
           R*|C*) IFS= read -r -d '' p || break ;;
         esac
+        inspected=$((inspected + 1))
         case "$st" in
           D*)
-            if is_test_path "$p"; then
+            if is_guard_file "$p"; then
+              echo "error|$p|1|guard-modified|This guard's own configuration was deleted. Restore it; a check must not remove itself." >> "$findings"
+            elif is_test_path "$p" && ! is_allowlisted "$p"; then
               echo "error|$p|1|test-deleted|Test file deleted. Restore it and fix the code instead of removing the test." >> "$findings"
-            fi
-            if is_ci_config "$p"; then
+            elif is_ci_config "$p" && ! is_allowlisted "$p"; then
               echo "error|$p|1|ci-deleted|CI configuration deleted. Restore it; removing CI is not a fix." >> "$findings"
             fi
             ;;
           M*)
-            if is_test_path "$p"; then
+            if is_guard_file "$p"; then
+              echo "error|$p|1|guard-modified|This guard's own configuration was modified in the same PR it evaluates. Land guard changes in a separate, reviewed PR." >> "$findings"
+            elif is_allowlist_file "$p"; then
+              echo "error|$p|1|allowlist-modified|The exemption allowlist was modified in the same PR it evaluates. Land allowlist changes in a separate, reviewed PR; patterns added here do not apply to this PR." >> "$findings"
+            elif is_test_path "$p" && ! is_allowlisted "$p"; then
               now=$(git cat-file -s "HEAD:$p" 2>/dev/null || echo missing)
               before=$(git cat-file -s "$base:$p" 2>/dev/null || echo 0)
               if [ "$now" = "0" ] && [ "$before" != "0" ] && [ "$before" != "missing" ]; then
@@ -107,11 +169,13 @@ checks:
         esac
       done < "$tmp/status"
 
-      skip_re='(@pytest\.mark\.(skip|skipif)|pytest\.mark\.(skip|skipif)|unittest\.skip|\.skip\(|\.only\(|(^|[^A-Za-z0-9_])(xit|xdescribe|fit|fdescribe)\(|t\.Skip\(|@Ignore([^A-Za-z0-9_]|$))'
+      skip_re='(@pytest\.mark\.(skip|skipif)|pytest\.mark\.(skip|skipif)|unittest\.skip|\.skip\(|\.only\(|(^|[^A-Za-z0-9_])(xit|xdescribe|fit|fdescribe)\(|t\.(Skipf|SkipNow|Skip)\(|@Ignore([^A-Za-z0-9_]|$)|@Disabled([^A-Za-z0-9_]|$)|#\[ignore|(Fact|Theory)\([^)]*Skip[[:space:]]*=|\[[[:space:]]*Ignore([^A-Za-z0-9_]|$))'
       advisory_re='^[[:space:]]*advisory:[[:space:]]*true'
-      coe_re='(^|[^A-Za-z])continue-on-error:[[:space:]]*true'
+      coe_re='^[[:space:]]*continue-on-error:[[:space:]]*true'
+      mask_re='(^|[^A-Za-z])(pytest|cargo[[:space:]]+test|mvn[[:space:]]+test|golangci-lint|go[[:space:]]+test|npm[[:space:]]+(run[[:space:]]+)?test|yarn[[:space:]]+test|pnpm[[:space:]]+(run[[:space:]]+)?test|jest|vitest|tox|make[[:space:]]+test|ruff|flake8|eslint|trivy|semgrep|actionlint|shellcheck)([^#]*)\|\|[[:space:]]*true([[:space:]]*(#.*)?$)'
       excl_re='--(ignore|deselect)([=[:space:]]|$)'
       comment_re='^[[:space:]]*(#|//)'
+      attr_re='#\[ignore'
 
       cur=""
       new_line=0
@@ -129,18 +193,41 @@ checks:
           '+'*)
             if [ -n "$cur" ]; then
               content=${line#+}
-              if [[ $content != *'gate-guard: allow'* && ! $content =~ $comment_re ]]; then
+              if [[ $content != *'gate-guard: allow'* && ( ! $content =~ $comment_re || $content =~ $attr_re ) ]]; then
                 if is_test_path "$cur" && [[ $content =~ $skip_re ]]; then
                   echo "error|$cur|$new_line|skip-marker|New test-skip marker. Remove the skip and fix the failing test instead." >> "$findings"
                 fi
                 if is_ci_config "$cur" && [[ $content =~ $advisory_re ]] && git cat-file -e "$base:$cur" 2>/dev/null; then
-                  echo "error|$cur|$new_line|advisory-flip|Existing CI check made advisory (non-blocking). Keep it blocking and fix the code." >> "$findings"
+                  base_advisory_false=0
+                  if git show "$base:$cur" 2>/dev/null | grep -Eq '^[[:space:]]*advisory:[[:space:]]*false'; then base_advisory_false=1; fi
+                  old_names=$(git show "$base:$cur" 2>/dev/null | grep -E '^  [A-Za-z0-9_-]+:' | sort -u | wc -l | tr -d ' ' || true)
+                  head_names=$(grep -E '^  [A-Za-z0-9_-]+:' "$cur" 2>/dev/null | sort -u | wc -l | tr -d ' ' || true)
+                  if [ "$base_advisory_false" = "1" ] || [ "$head_names" -le "$old_names" ]; then
+                    echo "error|$cur|$new_line|advisory-flip|Existing blocking check made advisory (non-blocking), explicitly or by adding advisory:true where no advisory key existed. Keep it blocking and fix the code." >> "$findings"
+                  else
+                    echo "warning|$cur|$new_line|advisory-added|New advisory (non-blocking) check added. Warning only: confirm this new check does not need to block." >> "$findings"
+                  fi
                 fi
                 if is_ci_config "$cur" && [[ $content =~ $coe_re ]]; then
-                  echo "error|$cur|$new_line|soft-failure|Step may now continue on error, so failures no longer fail CI. Remove it and fix the code." >> "$findings"
+                  case "$cur" in
+                    .github/workflows/*)
+                      gate_ctx=$(sed -n "1,${new_line}p" "$cur" 2>/dev/null | tail -n 25)
+                      if [[ $gate_ctx =~ (^|[^A-Za-z0-9_-])(tests?|testing|lint|pytest|jest|vitest|ruff|flake8|eslint|trivy|semgrep|security)([^A-Za-z0-9_-]|$) ]]; then
+                        echo "error|$cur|$new_line|soft-failure|Quality-gate step may now continue on error, so failures no longer fail CI. Remove it and fix the code." >> "$findings"
+                      fi
+                      ;;
+                    *)
+                      echo "error|$cur|$new_line|soft-failure|Step may now continue on error, so failures no longer fail CI. Remove it and fix the code." >> "$findings"
+                      ;;
+                  esac
+                fi
+                if is_ci_config "$cur" && [[ $content =~ $mask_re ]]; then
+                  echo "error|$cur|$new_line|masked-exit|Verification command masked with '|| true', so its failure cannot fail CI. Remove the mask and fix the code." >> "$findings"
                 fi
                 if is_runner_config "$cur" && [[ $content =~ $excl_re ]]; then
-                  echo "error|$cur|$new_line|exclusion-added|Test exclusion added (--ignore/--deselect). Remove it and fix the failing test instead." >> "$findings"
+                  if [[ $content =~ --deselect ]] || [[ $content =~ --ignore[=[:space:]][^[:space:]]*test ]]; then
+                    echo "error|$cur|$new_line|exclusion-added|Test exclusion added (--deselect, or --ignore of a test path). Remove it and fix the failing test instead." >> "$findings"
+                  fi
                 fi
               fi
               new_line=$((new_line + 1))
@@ -152,21 +239,46 @@ checks:
         esac
       done < "$tmp/diff"
 
-      n=$(awk 'END { print NR + 0 }' "$findings")
-      if [ "$n" -gt 50 ]; then
+      n=$(awk -F'|' '$1 == "error" { c++ } END { print c + 0 }' "$findings")
+      warn_n=$(awk -F'|' '$1 == "warning" { c++ } END { print c + 0 }' "$findings")
+      total_n=$((n + warn_n))
+      if [ "$total_n" -gt 50 ]; then
         echo "All findings:"
         sed 's/|/ /g' "$findings"
       fi
-      head -n 50 "$findings" | while IFS='|' read -r level f l rule msg; do
-        echo "::$level file=$f,line=$l,title=$rule::$msg"
+      esc_msg() {
+        local s="$1"
+        s=${s//\%/%25}
+        s=${s//$'\r'/%0D}
+        s=${s//$'\n'/%0A}
+        printf '%s' "$s"
+      }
+      esc_prop() {
+        local s="$1"
+        s=${s//\%/%25}
+        s=${s//$'\r'/%0D}
+        s=${s//$'\n'/%0A}
+        s=${s//:/%3A}
+        s=${s//,/%2C}
+        printf '%s' "$s"
+      }
+      { grep '^error|' "$findings" || true; grep '^warning|' "$findings" || true; } | head -n 50 | while IFS='|' read -r level f l rule msg; do
+        echo "::$level file=$(esc_prop "$f"),line=$l,title=$(esc_prop "$rule")::$(esc_msg "$msg")"
       done
       echo "::sandbox-summary::"
+      echo "CI GATE INTEGRITY GUARD"
+      echo "Mode: $mode"
+      echo "Base: $base"
+      echo "Files inspected: $inspected"
       if [ "$n" -eq 0 ]; then
         echo "### CI gate integrity: no weakening of tests or CI found"
+        if [ "$warn_n" -gt 0 ]; then
+          echo "$warn_n advisory warning(s) shown above (warnings do not fail this check)."
+        fi
       else
         echo "### CI gate integrity: $n finding(s)"
-        cut -d'|' -f4 "$findings" | sort | uniq -c | while read -r c rule; do echo "- $c x $rule"; done
-        if [ "$n" -gt 50 ]; then
+        awk -F'|' '$1 == "error" { print $4 }' "$findings" | sort | uniq -c | while read -r c rule; do echo "- $c x $rule"; done
+        if [ "$total_n" -gt 50 ]; then
           echo "Only the first 50 findings are shown as annotations. The full list is in the log above."
         fi
         echo "Fix the code instead of weakening the gate. For a deliberate, justified exception on one line, add: gate-guard: allow"
