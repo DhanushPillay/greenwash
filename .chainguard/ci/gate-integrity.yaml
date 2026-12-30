@@ -91,6 +91,13 @@ checks:
         esac
       }
 
+      is_chainguard_config() {
+        case "$1" in
+          .chainguard/ci.yaml|.chainguard/*.yaml|.chainguard/ci/*.yaml) return 0 ;;
+          *) return 1 ;;
+        esac
+      }
+
       is_runner_config() {
         case "$1" in
           pytest.ini|tox.ini|setup.cfg|pyproject.toml|*/pytest.ini|*/tox.ini|*/setup.cfg|*/pyproject.toml) return 0 ;;
@@ -131,6 +138,21 @@ checks:
         esac
       }
 
+      file_has_code() { # rev path: true when the file has a non-blank, non-comment line
+        local n
+        n=$(git show "$1:$2" 2>/dev/null | grep -Evc '^[[:space:]]*($|#|//|/\*|\*|\*/)' || true)
+        [ "${n:-0}" -gt 0 ]
+      }
+
+      check_block() { # check name on stdin: prints that check's own block from a Chainguard ci file
+        awk -v n="$1" '
+          inb && /^  [A-Za-z0-9_-]+:/ { exit }
+          inb && /^[^ ]/ { exit }
+          $0 ~ ("^  " n ":[[:space:]]*$") || $0 ~ ("^  " n ":[[:space:]]") { inb = 1 }
+          inb { print }
+        '
+      }
+
       inspected=0
       while IFS= read -r -d '' st; do
         IFS= read -r -d '' p || break
@@ -154,10 +176,8 @@ checks:
             elif is_allowlist_file "$p"; then
               echo "error|$p|1|allowlist-modified|The exemption allowlist was modified in the same PR it evaluates. Land allowlist changes in a separate, reviewed PR; patterns added here do not apply to this PR." >> "$findings"
             elif is_test_path "$p" && ! is_allowlisted "$p"; then
-              now=$(git cat-file -s "HEAD:$p" 2>/dev/null || echo missing)
-              before=$(git cat-file -s "$base:$p" 2>/dev/null || echo 0)
-              if [ "$now" = "0" ] && [ "$before" != "0" ] && [ "$before" != "missing" ]; then
-                echo "error|$p|1|test-emptied|Test file emptied. Restore its tests and fix the code instead." >> "$findings"
+              if ! file_has_code HEAD "$p" && file_has_code "$base" "$p"; then
+                echo "error|$p|1|test-emptied|Test file emptied (no code left, only blank or comment lines). Restore its tests and fix the code instead." >> "$findings"
               fi
             fi
             ;;
@@ -165,7 +185,7 @@ checks:
       done < "$tmp/status"
 
       skip_re='(@pytest\.mark\.(skip|skipif)|pytest\.mark\.(skip|skipif)|unittest\.skip|\.skip\(|\.only\(|(^|[^A-Za-z0-9_])(xit|xdescribe|fit|fdescribe)\(|t\.(Skipf|SkipNow|Skip)\(|@Ignore([^A-Za-z0-9_]|$)|@Disabled([^A-Za-z0-9_]|$)|#\[ignore|(Fact|Theory)\([^)]*Skip[[:space:]]*=|\[[[:space:]]*Ignore([^A-Za-z0-9_]|$))'
-      advisory_re='^[[:space:]]*advisory:[[:space:]]*true'
+      advisory_re='^    advisory:[[:space:]]*true'
       coe_re='^[[:space:]]*continue-on-error:[[:space:]]*true'
       mask_re='(^|[^A-Za-z])(pytest|cargo[[:space:]]+test|mvn[[:space:]]+test|golangci-lint|go[[:space:]]+test|npm[[:space:]]+(run[[:space:]]+)?test|yarn[[:space:]]+test|pnpm[[:space:]]+(run[[:space:]]+)?test|jest|vitest|tox|make[[:space:]]+test|ruff|flake8|eslint|trivy|semgrep|actionlint|shellcheck)([^#]*)\|\|[[:space:]]*true([[:space:]]*(#.*)?$)'
       excl_re='--(ignore|deselect)([=[:space:]]|$)'
@@ -192,15 +212,15 @@ checks:
                 if is_test_path "$cur" && [[ $content =~ $skip_re ]]; then
                   echo "error|$cur|$new_line|skip-marker|New test-skip marker. Remove the skip and fix the failing test instead." >> "$findings"
                 fi
-                if is_ci_config "$cur" && [[ $content =~ $advisory_re ]] && git cat-file -e "$base:$cur" 2>/dev/null; then
-                  base_advisory_false=0
-                  if git show "$base:$cur" 2>/dev/null | grep -Eq '^[[:space:]]*advisory:[[:space:]]*false'; then base_advisory_false=1; fi
-                  old_names=$(git show "$base:$cur" 2>/dev/null | grep -E '^  [A-Za-z0-9_-]+:' | sort -u | wc -l | tr -d ' ' || true)
-                  head_names=$(grep -E '^  [A-Za-z0-9_-]+:' "$cur" 2>/dev/null | sort -u | wc -l | tr -d ' ' || true)
-                  if [ "$base_advisory_false" = "1" ] || [ "$head_names" -le "$old_names" ]; then
-                    echo "error|$cur|$new_line|advisory-flip|Existing blocking check made advisory (non-blocking), explicitly or by adding advisory:true where no advisory key existed. Keep it blocking and fix the code." >> "$findings"
-                  else
-                    echo "warning|$cur|$new_line|advisory-added|New advisory (non-blocking) check added. Warning only: confirm this new check does not need to block." >> "$findings"
+                if is_chainguard_config "$cur" && [[ $content =~ $advisory_re ]] && git cat-file -e "$base:$cur" 2>/dev/null; then
+                  owner=$(awk -v L="$new_line" 'NR <= L && /^  [A-Za-z0-9_-]+:/ { n = $1; sub(/:.*/, "", n) } NR == L { print n; exit }' "$cur" 2>/dev/null || true)
+                  if [ -n "$owner" ]; then
+                    base_block=$(git show "$base:$cur" 2>/dev/null | check_block "$owner" || true)
+                    if [ -z "$base_block" ]; then
+                      echo "warning|$cur|$new_line|advisory-added|New advisory (non-blocking) check '$owner' added. Warning only: confirm this new check does not need to block." >> "$findings"
+                    elif ! printf '%s\n' "$base_block" | grep -Eq '^[[:space:]]*advisory:[[:space:]]*true'; then
+                      echo "error|$cur|$new_line|advisory-flip|Check '$owner' was blocking in the base revision and is now advisory (non-blocking), explicitly or by adding advisory:true where no advisory key existed. Keep it blocking and fix the code." >> "$findings"
+                    fi
                   fi
                 fi
                 if is_ci_config "$cur" && [[ $content =~ $coe_re ]]; then

@@ -11,9 +11,9 @@ All rules are diff-only: only changes the PR itself introduces are flagged, comp
 | Rule | What it flags |
 | --- | --- |
 | `test-deleted` | A test file that existed in the base revision is deleted |
-| `test-emptied` | A test file that existed in the base revision is emptied |
+| `test-emptied` | A test file that existed in the base revision is emptied: zero bytes, or only blank and comment lines left |
 | `skip-marker` | A new skip marker added to a test file (`pytest.mark.skip`, `unittest.skip`, `.skip(`, `.only(`, `xit`/`xdescribe`/`fit`, Go `t.Skip(`/`t.Skipf(`/`t.SkipNow(`, `@Ignore`, `@Disabled`, C# `[Fact(Skip = ...)]`/`[Ignore]`, Rust `#[ignore]`) |
-| `advisory-flip` | An existing blocking check made advisory: `advisory: false` changed to `true`, or `advisory: true` added to an existing check where the base set no advisory key (absent means blocking). A brand-new advisory check (new check name) is only a warning (`advisory-added`), not a failure |
+| `advisory-flip` | An existing blocking check made advisory: `advisory: false` changed to `true`, or `advisory: true` added to an existing check where the base set no advisory key (absent means blocking). Matched per check name: the guard reads the base revision block for the check that owns the new `advisory: true` line. A brand-new advisory check (name absent from the base) is only a warning (`advisory-added`), not a failure, even when other base checks are explicitly blocking |
 | `soft-failure` | `continue-on-error: true` added to a test/lint/security step or job in a GitHub Actions workflow, or anywhere in a Chainguard config. Deploy steps are not flagged |
 | `masked-exit` | `\|\| true` appended to a recognised verification command (`pytest`, `go test`, `npm test`, `jest`, `trivy`, `shellcheck`, ...) in CI config, hiding its failure |
 | `guard-modified` | This guard's own config (`.chainguard/ci/gate-integrity.yaml` or `.chainguard/gate-integrity.yaml`) is edited in the PR. A check must never grade its own homework |
@@ -29,15 +29,27 @@ If a change is deliberate and justified, add `gate-guard: allow` to the flagged 
 
 This check is blocking by design (no `advisory: true`). If you want to try it as a warning first, add `advisory: true` yourself.
 
-Directory layout (`.chainguard/ci/*.yaml`):
+Quick install from a fresh clone, run at the root of your repository (directory layout, `.chainguard/ci/*.yaml`):
 
 ```bash
+git clone --depth 1 https://github.com/DhanushPillay/greenwash /tmp/greenwash
 mkdir -p .chainguard/ci
-cp gate-integrity.yaml .chainguard/ci/
+cp /tmp/greenwash/.chainguard/ci/gate-integrity.yaml .chainguard/ci/
 chainctl checks validate .
 ```
 
 Single-file layout (`.chainguard/ci.yaml`): drop the file as `.chainguard/gate-integrity.yaml` beside your `ci.yaml`, or merge the `integrity` check and the `bash`, `git` packages into your existing `ci.yaml`. Use only one config layout per repository (either `.chainguard/ci.yaml` or the `.chainguard/ci/` directory) — Chainguard reads one layout; mixing them can break your checks.
+
+On pull requests Chainguard supplies the base commit automatically as `CHAINGUARD_BASE_REVISION`, so nothing else is needed in CI. For a local run, pass the base yourself: `GATE_GUARD_BASE=$(git rev-parse HEAD~1) bash /path/to/extracted-guard.sh`, or run `chainctl checks failures .` / `chainctl checks explain .` against your last run. If no base is available locally the guard prints `Skipped` and exits 0 instead of guessing.
+
+To check a fresh repository end to end without pushing (needs `chainctl` logged in for a real run, offline for validation only):
+
+```bash
+d=$(mktemp -d) && cd "$d" && git init -q -b main
+mkdir -p .chainguard/ci tests src && cp /tmp/greenwash/.chainguard/ci/gate-integrity.yaml .chainguard/ci/
+printf 'def test_ok():\n    assert True\n' > tests/test_ok.py && git add -A && git -c user.name=t -c user.email=t@t commit -qm base
+chainctl checks validate .
+```
 
 The check needs no network access. It uses only `git` and `bash`.
 
@@ -47,7 +59,9 @@ For production use, pair this with independent controls: require the Chainguard 
 
 - It detects objectively verifiable weakening of tests and CI. It does not judge intent, and it does not decide whether a change was made by an agent.
 - The base revision is explicit (`CHAINGUARD_BASE_REVISION`, or `GATE_GUARD_BASE` locally). Guessed fallbacks (merge HEAD, `origin/main`) run only with `GATE_GUARD_ALLOW_GUESS=1`; with no base it skips cleanly instead of guessing from `HEAD~1`.
-- YAML is scanned line by line, not parsed. Deeply restructured CI config (anchors, multi-line values) can hide a weakening or, rarely, flag an innocent line. Comment lines are ignored.
+- YAML is scanned line by line, not parsed. Deeply restructured CI config (anchors, multi-line values) can hide a weakening or, rarely, flag an innocent line. Comment lines are ignored. Advisory ownership assumes the standard two-space check list (`  name:`) and four-space check keys (`    advisory: true`); a check reformatted to another indentation may be misattributed.
+- `test-emptied` means no code lines remain (blank and `#`, `//`, `/*`, `*` comment lines only). A file gutted but left with a trivial stub (for example a single `pass`) is not detected.
+- A missing base revision is reported as `Skipped` and passes (exit 0). A base value that is set but not a valid commit is a loud config failure (exit 2).
 - It does not compare test functions semantically: deleting one test function from a file that still has other tests is not caught. That needs per-language parsing and is deliberately out of scope.
 - Broad suppression comments (`# noqa`, `//nolint`, `@ts-ignore`), `.trivyignore`/`.gitleaksignore` entries, network egress changes, and `xfail`/TODO markers are not flagged in this version.
 
@@ -73,7 +87,7 @@ python -m pytest -q   # on the fixed tree: 3 passed
 bash scripts/run-local-tests.sh
 ```
 
-This extracts the exact script shipped in `.chainguard/ci/gate-integrity.yaml` (via `scripts/extract-guard.py`) and runs it against throwaway git repositories with planted clean and weakening changes (32 scenarios). Needs `bash`, `git`, and `python` on PATH.
+This extracts the exact script shipped in `.chainguard/ci/gate-integrity.yaml` (via `scripts/extract-guard.py`) and runs it against throwaway git repositories with planted clean and weakening changes (34 scenarios). Needs `bash`, `git`, and `python` on PATH.
 
 ## License
 

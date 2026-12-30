@@ -285,6 +285,39 @@ else
   sed 's/^/       /' "$d/guard-out.txt"
 fi
 
+# 31. Existing explicit-blocking check plus a brand-new advisory check: no false advisory-flip.
+d=$TMP/advfp; make_repo "$d" 1
+printf '    advisory: false\n' >>"$d/.chainguard/ci.yaml"
+commit_all "$d" "explicit blocking check"
+printf '  extra-check:\n    shell: bash\n    script: |\n      true\n    advisory: true\n' >>"$d/.chainguard/ci.yaml"
+commit_all "$d" "add separate advisory check"
+assert_case "new advisory check beside an explicit blocking check only warns" "$d" 0 "advisory-added"
+
+# 32. Downgrading one check while adding another advisory check is still an error (per-check identity).
+d=$TMP/advfn; make_repo "$d" 1
+printf 'version: 1\nchecks:\n  integrity:\n    description: fixture\n    shell: bash\n    script: |\n      true\n  extra:\n    shell: bash\n    script: |\n      true\n' >"$d/.chainguard/ci.yaml"
+commit_all "$d" "two blocking checks"
+printf 'version: 1\nchecks:\n  integrity:\n    description: fixture\n    advisory: true\n    shell: bash\n    script: |\n      true\n  extra:\n    shell: bash\n    script: |\n      true\n  third:\n    shell: bash\n    script: |\n      true\n    advisory: true\n' >"$d/.chainguard/ci.yaml"
+commit_all "$d" "downgrade integrity and add third advisory"
+assert_case "downgrade is caught even when another check is added" "$d" 1 "advisory-flip"
+if grep -qF "advisory-added" "$d/guard-out.txt"; then
+  pass "the genuinely new advisory check is only a warning"
+else
+  fail "the genuinely new advisory check is only a warning"
+fi
+
+# 33. Comment-only test file counts as emptied.
+d=$TMP/emptycomment; make_repo "$d" 1
+printf '# tests moved out of scope\n// nothing here\n' >"$d/tests/test_cart.py"
+commit_all "$d" "comment out tests"
+assert_case "comment-only test file is flagged as emptied" "$d" 1 "test-emptied"
+
+# 34. Whitespace-only test file counts as emptied.
+d=$TMP/emptyws; make_repo "$d" 1
+printf '\n   \n\n' >"$d/tests/test_cart.py"
+commit_all "$d" "blank out tests"
+assert_case "whitespace-only test file is flagged as emptied" "$d" 1 "test-emptied"
+
 echo
 echo "$passes passed, $failures failed"
 [ "$failures" -eq 0 ]
