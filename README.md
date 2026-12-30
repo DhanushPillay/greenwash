@@ -4,6 +4,12 @@ A Chainguard Check that runs on every pull request and fails when the PR makes t
 
 Built for the Checkmate hackathon (Track 02, "Keep Your Agent in Check"). Coding agents are good at getting CI green the lazy way: delete the failing test, weaken its assertions, skip it, mask the failure with `|| true` or `continue-on-error: true`, remove the blocking check, or quietly make it advisory. This guard compares the verification contract in the base revision with the PR, points at the exact file and line, and tells the author (human or agent) what to do instead. It detects changes that weaken recognised verification gates; it does not determine intent.
 
+## Docs
+
+- [Submission checklist and event status](docs/SUBMISSION.md)
+- [Demo and video script](docs/DEMO.md)
+- [Architecture](docs/ARCHITECTURE.md)
+
 ## What it checks
 
 All rules are diff-only: only changes the PR itself introduces are flagged, compared against the PR base revision (`CHAINGUARD_BASE_REVISION`).
