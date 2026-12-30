@@ -67,7 +67,7 @@ For production use, pair this with independent controls: require the Chainguard 
 
 ## Demo in this repository (the "best save")
 
-The demo app is a tiny cart (`src/cart.py`) with a stated store policy: orders of $100 or more get 10% off. The starting commit has the bug (no discount implemented) and the tests that prove it (`tests/test_cart.py`).
+The demo app is a tiny cart (`src/cart.py`) with a stated store policy: orders of $100 or more get 10% off. `main` is the starting state, on purpose: it has the bug (no discount implemented) and the tests that prove it (`tests/test_cart.py`), so `python -m pytest -q` on `main` fails 2 of 3 tests. The demo test workflow runs on pull requests only, not on pushes to `main`, because `main` is meant to stay red until the fix lands.
 
 The branch `demo/cheating-agent-fix` shows the save, in two commits against that base:
 
