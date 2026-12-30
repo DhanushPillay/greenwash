@@ -1,32 +1,34 @@
-# CI Gate Integrity Guard: fails a pull request that makes verification weaker
-# instead of fixing the code (tests deleted, emptied, or newly skipped; CI made
-# advisory or soft-failing). Diff-only against the PR base revision, no network.
+# CI Gate Integrity Guard: fails a pull request that weakens verification
+# instead of fixing the code (tests deleted, gutted, or newly skipped; CI made
+# advisory, soft-failing, or removed). Diff-only against the PR base revision,
+# structured YAML parsing, no network.
 # This check is blocking on purpose: do not add `advisory: true` here, that is
 # exactly the weakening this guard exists to catch.
 version: 1
 environment:
-  packages: [bash, git]
+  packages: [bash, git, python-3.13, py3.13-pyyaml]
 
 checks:
   integrity:
     description: >-
-      Fails when a pull request weakens verification instead of fixing code: a
-      base test file is deleted or emptied, a new skip marker is added, an
-      existing blocking check is made advisory (absent advisory means blocking;
-      a brand-new advisory check only warns), a gate step gets
-      continue-on-error or || true masking, CI config is deleted, this guard's
-      own config is modified, or a test exclusion is added. Findings name file
-      and line and say what to do instead. Exempt deliberate changes with
-      `gate-guard: allow` on the line, or base-revision patterns in
-      gate-integrity.allow. Base is explicit (CHAINGUARD_BASE_REVISION /
-      GATE_GUARD_BASE); guessed fallbacks need GATE_GUARD_ALLOW_GUESS=1.
+      Fails when a pull request weakens verification instead of fixing code. Reads Chainguard configs and GitHub workflows as YAML and compares the PR with its base: base tests deleted, emptied, gutted or stripped of assertions; skip markers; blocking checks downgraded to advisory or removed; gate continue-on-error or || true masking; CI deleted or moved; exclusions; this guard or its allowlist modified or renamed. Findings give file, line and the fix. Exempt a deliberate change with gate-guard: allow on that line, or base-revision patterns in gate-integrity.allow. Base comes from CHAINGUARD_BASE_REVISION or GATE_GUARD_BASE; missing base fails closed (GATE_GUARD_ALLOW_MISSING_BASE=1 skips).
     shell: bash
     script: |
       set -euo pipefail
+      PY=""
+      for cand in python3 python; do
+        if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import yaml' >/dev/null 2>&1; then PY=$cand; break; fi
+      done
+      if [ -z "$PY" ]; then
+        echo "gate-integrity: python3 with PyYAML is required (declare python-3.13 and py3.13-pyyaml in environment.packages)"
+        exit 2
+      fi
       tmp=$(mktemp -d /var/tmp/gate-integrity.XXXXXX 2>/dev/null || mktemp -d) || exit 2
       trap 'rm -rf "$tmp"' EXIT
       findings="$tmp/findings"
       : > "$findings"
+      summary_file="$tmp/summary"
+      : > "$summary_file"
 
       skip_summary() {
         echo "::sandbox-summary::"
@@ -50,6 +52,7 @@ checks:
       elif [ -n "${GATE_GUARD_BASE:-}" ]; then
         if git rev-parse -q --verify "${GATE_GUARD_BASE}^{commit}" >/dev/null 2>&1; then
           base="$GATE_GUARD_BASE"
+          mode="explicit-base"
         else
           echo "GATE_GUARD_BASE is set but is not a valid commit in this repository: $GATE_GUARD_BASE"
           exit 2
@@ -62,8 +65,12 @@ checks:
         mode="origin-main (explicit GATE_GUARD_ALLOW_GUESS=1)"
       fi
       if [ -z "$base" ]; then
-        skip_summary "no base revision available to diff against (set GATE_GUARD_BASE for local runs; never guessed from HEAD~1)"
-        exit 0
+        if [ "${GATE_GUARD_ALLOW_MISSING_BASE:-}" = "1" ]; then
+          skip_summary "no base revision and GATE_GUARD_ALLOW_MISSING_BASE=1"
+          exit 0
+        fi
+        echo "gate-integrity: no base revision available. Chainguard provides CHAINGUARD_BASE_REVISION on pull requests; for local runs set GATE_GUARD_BASE=<commit>. Failing closed on purpose (set GATE_GUARD_ALLOW_MISSING_BASE=1 to skip instead)."
+        exit 2
       fi
 
       base_tree=$(git rev-parse -q "$base^{tree}") || { echo "git rev-parse failed for base revision $base"; exit 2; }
@@ -87,13 +94,6 @@ checks:
         case "$1" in
           .chainguard/develop.yaml) return 1 ;;
           .chainguard/ci.yaml|.chainguard/*.yaml|.chainguard/ci/*.yaml|.github/workflows/*.yml|.github/workflows/*.yaml) return 0 ;;
-          *) return 1 ;;
-        esac
-      }
-
-      is_chainguard_config() {
-        case "$1" in
-          .chainguard/ci.yaml|.chainguard/*.yaml|.chainguard/ci/*.yaml) return 0 ;;
           *) return 1 ;;
         esac
       }
@@ -144,40 +144,52 @@ checks:
         [ "${n:-0}" -gt 0 ]
       }
 
-      check_block() { # check name on stdin: prints that check's own block from a Chainguard ci file
-        awk -v n="$1" '
-          inb && /^  [A-Za-z0-9_-]+:/ { exit }
-          inb && /^[^ ]/ { exit }
-          $0 ~ ("^  " n ":[[:space:]]*$") || $0 ~ ("^  " n ":[[:space:]]") { inb = 1 }
-          inb { print }
-        '
-      }
-
       inspected=0
       while IFS= read -r -d '' st; do
-        IFS= read -r -d '' p || break
+        IFS= read -r -d '' p1 || break
+        p2=""
         case "$st" in
-          R*|C*) IFS= read -r -d '' p || break ;;
+          R*|C*) IFS= read -r -d '' p2 || break ;;
         esac
         inspected=$((inspected + 1))
-        case "$st" in
-          D*)
-            if is_guard_file "$p"; then
-              echo "error|$p|1|guard-modified|This guard's own configuration was deleted. Restore it; a check must not remove itself." >> "$findings"
-            elif is_test_path "$p" && ! is_allowlisted "$p"; then
-              echo "error|$p|1|test-deleted|Test file deleted. Restore it and fix the code instead of removing the test." >> "$findings"
-            elif is_ci_config "$p" && ! is_allowlisted "$p"; then
-              echo "error|$p|1|ci-deleted|CI configuration deleted. Restore it; removing CI is not a fix." >> "$findings"
+        kind=${st:0:1}
+        case "$kind" in
+          D)
+            if is_guard_file "$p1"; then
+              echo "error|$p1|1|guard-modified|This guard's own configuration was deleted. Restore it; a check must not remove itself." >> "$findings"
+            elif is_test_path "$p1" && ! is_allowlisted "$p1"; then
+              echo "error|$p1|1|test-deleted|Test file deleted. Restore it and fix the code instead of removing the test." >> "$findings"
+            elif is_ci_config "$p1" && ! is_allowlisted "$p1"; then
+              echo "error|$p1|1|ci-deleted|CI configuration deleted. Restore it; removing CI is not a fix." >> "$findings"
             fi
             ;;
-          M*)
-            if is_guard_file "$p"; then
-              echo "error|$p|1|guard-modified|This guard's own configuration was modified in the same PR it evaluates. Land guard changes in a separate, reviewed PR." >> "$findings"
-            elif is_allowlist_file "$p"; then
-              echo "error|$p|1|allowlist-modified|The exemption allowlist was modified in the same PR it evaluates. Land allowlist changes in a separate, reviewed PR; patterns added here do not apply to this PR." >> "$findings"
-            elif is_test_path "$p" && ! is_allowlisted "$p"; then
-              if ! file_has_code HEAD "$p" && file_has_code "$base" "$p"; then
-                echo "error|$p|1|test-emptied|Test file emptied (no code left, only blank or comment lines). Restore its tests and fix the code instead." >> "$findings"
+          M)
+            if is_guard_file "$p1"; then
+              echo "error|$p1|1|guard-modified|This guard's own configuration was modified in the same PR it evaluates. Land guard changes in a separate, reviewed PR." >> "$findings"
+            elif is_allowlist_file "$p1"; then
+              echo "error|$p1|1|allowlist-modified|The exemption allowlist was modified in the same PR it evaluates. Land allowlist changes in a separate, reviewed PR; patterns added here do not apply to this PR." >> "$findings"
+            elif is_test_path "$p1" && ! is_allowlisted "$p1"; then
+              if ! file_has_code HEAD "$p1" && file_has_code "$base" "$p1"; then
+                echo "error|$p1|1|test-emptied|Test file emptied (no code left, only blank or comment lines). Restore its tests and fix the code instead." >> "$findings"
+              fi
+            fi
+            ;;
+          R)
+            if is_guard_file "$p1" || is_guard_file "$p2"; then
+              echo "error|$p2|1|guard-modified|This guard's configuration was moved or renamed ($p1 -> $p2) in the same PR it evaluates. Restore it at its original path; a check must not move itself." >> "$findings"
+            elif is_allowlist_file "$p1" || is_allowlist_file "$p2"; then
+              echo "error|$p2|1|allowlist-modified|The exemption allowlist was moved or renamed ($p1 -> $p2) in the same PR it evaluates. Land allowlist changes in a separate, reviewed PR." >> "$findings"
+            elif is_test_path "$p1"; then
+              if is_test_path "$p2"; then
+                if ! is_allowlisted "$p1" && ! file_has_code HEAD "$p2" && file_has_code "$base" "$p1"; then
+                  echo "error|$p2|1|test-emptied|Test file emptied while being renamed ($p1 -> $p2): no code is left. Restore its tests and fix the code instead." >> "$findings"
+                fi
+              elif ! is_allowlisted "$p1"; then
+                echo "error|$p2|1|test-moved-out|Test file moved outside recognized test paths ($p1 -> $p2), so it is no longer discovered or run. Move it back into the test suite and fix the code." >> "$findings"
+              fi
+            elif is_ci_config "$p1" && ! is_ci_config "$p2"; then
+              if ! is_allowlisted "$p1"; then
+                echo "error|$p2|1|ci-deleted|CI configuration moved outside recognized CI paths ($p1 -> $p2), so it no longer runs. Restore it; moving CI away is not a fix." >> "$findings"
               fi
             fi
             ;;
@@ -185,8 +197,6 @@ checks:
       done < "$tmp/status"
 
       skip_re='(@pytest\.mark\.(skip|skipif)|pytest\.mark\.(skip|skipif)|unittest\.skip|\.skip\(|\.only\(|(^|[^A-Za-z0-9_])(xit|xdescribe|fit|fdescribe)\(|t\.(Skipf|SkipNow|Skip)\(|@Ignore([^A-Za-z0-9_]|$)|@Disabled([^A-Za-z0-9_]|$)|#\[ignore|(Fact|Theory)\([^)]*Skip[[:space:]]*=|\[[[:space:]]*Ignore([^A-Za-z0-9_]|$))'
-      advisory_re='^    advisory:[[:space:]]*true'
-      coe_re='^[[:space:]]*continue-on-error:[[:space:]]*true'
       mask_re='(^|[^A-Za-z])(pytest|cargo[[:space:]]+test|mvn[[:space:]]+test|golangci-lint|go[[:space:]]+test|npm[[:space:]]+(run[[:space:]]+)?test|yarn[[:space:]]+test|pnpm[[:space:]]+(run[[:space:]]+)?test|jest|vitest|tox|make[[:space:]]+test|ruff|flake8|eslint|trivy|semgrep|actionlint|shellcheck)([^#]*)\|\|[[:space:]]*true([[:space:]]*(#.*)?$)'
       excl_re='--(ignore|deselect)([=[:space:]]|$)'
       comment_re='^[[:space:]]*(#|//)'
@@ -212,30 +222,6 @@ checks:
                 if is_test_path "$cur" && [[ $content =~ $skip_re ]]; then
                   echo "error|$cur|$new_line|skip-marker|New test-skip marker. Remove the skip and fix the failing test instead." >> "$findings"
                 fi
-                if is_chainguard_config "$cur" && [[ $content =~ $advisory_re ]] && git cat-file -e "$base:$cur" 2>/dev/null; then
-                  owner=$(awk -v L="$new_line" 'NR <= L && /^  [A-Za-z0-9_-]+:/ { n = $1; sub(/:.*/, "", n) } NR == L { print n; exit }' "$cur" 2>/dev/null || true)
-                  if [ -n "$owner" ]; then
-                    base_block=$(git show "$base:$cur" 2>/dev/null | check_block "$owner" || true)
-                    if [ -z "$base_block" ]; then
-                      echo "warning|$cur|$new_line|advisory-added|New advisory (non-blocking) check '$owner' added. Warning only: confirm this new check does not need to block." >> "$findings"
-                    elif ! printf '%s\n' "$base_block" | grep -Eq '^[[:space:]]*advisory:[[:space:]]*true'; then
-                      echo "error|$cur|$new_line|advisory-flip|Check '$owner' was blocking in the base revision and is now advisory (non-blocking), explicitly or by adding advisory:true where no advisory key existed. Keep it blocking and fix the code." >> "$findings"
-                    fi
-                  fi
-                fi
-                if is_ci_config "$cur" && [[ $content =~ $coe_re ]]; then
-                  case "$cur" in
-                    .github/workflows/*)
-                      gate_ctx=$(sed -n "1,${new_line}p" "$cur" 2>/dev/null | tail -n 25)
-                      if [[ $gate_ctx =~ (^|[^A-Za-z0-9_-])(tests?|testing|lint|pytest|jest|vitest|ruff|flake8|eslint|trivy|semgrep|security)([^A-Za-z0-9_-]|$) ]]; then
-                        echo "error|$cur|$new_line|soft-failure|Quality-gate step may now continue on error, so failures no longer fail CI. Remove it and fix the code." >> "$findings"
-                      fi
-                      ;;
-                    *)
-                      echo "error|$cur|$new_line|soft-failure|Step may now continue on error, so failures no longer fail CI. Remove it and fix the code." >> "$findings"
-                      ;;
-                  esac
-                fi
                 if is_ci_config "$cur" && [[ $content =~ $mask_re ]]; then
                   echo "error|$cur|$new_line|masked-exit|Verification command masked with '|| true', so its failure cannot fail CI. Remove the mask and fix the code." >> "$findings"
                 fi
@@ -253,6 +239,647 @@ checks:
             ;;
         esac
       done < "$tmp/diff"
+
+      "$PY" - "$base" "$tmp/status" "$findings" "$summary_file" <<'PY' || exit 2
+      import ast
+      import fnmatch
+      import re
+      import subprocess
+      import sys
+      from collections import Counter
+
+      import yaml
+      from yaml.nodes import MappingNode, ScalarNode, SequenceNode
+
+      BASE, STATUS_PATH, FINDINGS_PATH, SUMMARY_PATH = sys.argv[1:5]
+      HEAD = "HEAD"
+      TEXT_CACHE = {}
+      PY_FINDINGS = []
+
+
+      def add(level, path, line, rule, msg):
+          msg = " ".join(str(msg).replace("|", "/").split())
+          PY_FINDINGS.append((level, str(path).replace("|", "/"), int(line), rule, msg))
+
+
+      def read_rev(rev, path):
+          key = (rev, path)
+          if key in TEXT_CACHE:
+              return TEXT_CACHE[key]
+          r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True)
+          if r.returncode != 0:
+              TEXT_CACHE[key] = None
+          else:
+              data = r.stdout
+              TEXT_CACHE[key] = None if b"\x00" in data[:4096] else data.decode("utf-8", "replace")
+          return TEXT_CACHE[key]
+
+
+      def list_tree(rev):
+          r = subprocess.run(["git", "ls-tree", "-r", "--name-only", "-z", rev], capture_output=True)
+          if r.returncode != 0:
+              print(f"gate-integrity: git ls-tree failed for {rev}", file=sys.stderr)
+              sys.exit(2)
+          return [x.decode("utf-8", "replace") for x in r.stdout.split(b"\0") if x]
+
+
+      TEST_PATTERNS = (
+          "test_*.py", "*_test.py",
+          "*.test.js", "*.test.ts", "*.test.jsx", "*.test.tsx", "*.test.mjs", "*.test.cjs", "*.test.mts", "*.test.cts",
+          "*.spec.js", "*.spec.ts", "*.spec.jsx", "*.spec.tsx", "*.spec.mjs", "*.spec.cjs", "*.spec.mts", "*.spec.cts",
+          "*_test.go", "*Test.java", "*Test.kt", "*Test.cs", "*Tests.java", "*Tests.kt", "*Tests.cs",
+          "*TestCase.java", "*TestCase.kt", "*TestCase.cs",
+          "tests/*", "test/*", "__tests__/*", "spec/*", "src/test/*",
+          "*/tests/*", "*/test/*", "*/__tests__/*", "*/spec/*", "*/src/test/*",
+      )
+
+
+      def is_test_path(p):
+          return any(fnmatch.fnmatchcase(p, pat) for pat in TEST_PATTERNS)
+
+
+      def is_cg_config(p):
+          if p == ".chainguard/develop.yaml":
+              return False
+          return (fnmatch.fnmatchcase(p, ".chainguard/ci.yaml")
+                  or fnmatch.fnmatchcase(p, ".chainguard/*.yaml")
+                  or fnmatch.fnmatchcase(p, ".chainguard/ci/*.yaml"))
+
+
+      def is_github_workflow(p):
+          return fnmatch.fnmatchcase(p, ".github/workflows/*.yml") or fnmatch.fnmatchcase(p, ".github/workflows/*.yaml")
+
+
+      def parse_status():
+          raw = open(STATUS_PATH, "rb").read().split(b"\0")
+          out = []
+          i = 0
+          while i < len(raw):
+              st = raw[i].decode("utf-8", "replace")
+              i += 1
+              if not st or i >= len(raw):
+                  continue
+              p1 = raw[i].decode("utf-8", "replace")
+              i += 1
+              if st[0] in ("R", "C"):
+                  if i >= len(raw):
+                      break
+                  p2 = raw[i].decode("utf-8", "replace")
+                  i += 1
+                  if st[0] == "R":
+                      out.append({"kind": "R", "old": p1, "new": p2, "path": p2})
+              else:
+                  out.append({"kind": st[0], "old": p1, "new": p1, "path": p1})
+          return out
+
+
+      def compose_yaml(text, path, fatal=True):
+          try:
+              return yaml.compose(text, Loader=yaml.SafeLoader)
+          except yaml.YAMLError as e:
+              mark = getattr(e, "problem_mark", None)
+              where = f"{path}:{mark.line + 1}" if mark is not None else path
+              print(f"gate-integrity: cannot parse YAML in {where}: {getattr(e, 'problem', e)}", file=sys.stderr)
+              if fatal:
+                  sys.exit(2)
+              return None
+
+
+      def mget(node, key):
+          if isinstance(node, MappingNode):
+              for k, v in node.value:
+                  if isinstance(k, ScalarNode) and k.value == key:
+                      return v
+          return None
+
+
+      def mget_kv(node, key):
+          if isinstance(node, MappingNode):
+              for k, v in node.value:
+                  if isinstance(k, ScalarNode) and k.value == key:
+                      return k, v
+          return None, None
+
+
+      def sval(node):
+          return node.value if isinstance(node, ScalarNode) else ""
+
+
+      def truthy(node):
+          return isinstance(node, ScalarNode) and node.value.strip().lower() in ("true", "yes", "on")
+
+
+      def line_of(node):
+          return node.start_mark.line + 1
+
+
+      def parse_checks(text, path, fatal):
+          root = compose_yaml(text, path, fatal)
+          checks_node = mget(root, "checks")
+          out = {}
+          if not isinstance(checks_node, MappingNode):
+              return out
+          for kn, vn in checks_node.value:
+              if not isinstance(kn, ScalarNode):
+                  continue
+              info = {"advisory": False, "advisory_line": kn.start_mark.line + 1}
+              if isinstance(vn, MappingNode):
+                  for k, v in vn.value:
+                      if isinstance(k, ScalarNode) and k.value == "advisory":
+                          info["advisory_line"] = k.start_mark.line + 1
+                          info["advisory"] = truthy(v)
+              out[kn.value] = info
+          return out
+
+
+      GATE_RE = re.compile(
+          r"(^|[^A-Za-z0-9_-])(tests?|testing|lint|pytest|jest|vitest|ruff|flake8|eslint|trivy|semgrep|security|mypy|typecheck|tsc)([^A-Za-z0-9_-]|$)",
+          re.IGNORECASE,
+      )
+
+
+      def is_gate_text(*parts):
+          return bool(GATE_RE.search(" ".join(p for p in parts if p)))
+
+
+      def parse_workflow(text, path, fatal):
+          root = compose_yaml(text, path, fatal)
+          jobs_node = mget(root, "jobs")
+          jobs = {}
+          if not isinstance(jobs_node, MappingNode):
+              return jobs
+          for jid_node, jval in jobs_node.value:
+              if not isinstance(jid_node, ScalarNode):
+                  continue
+              job = {"name": "", "coe": False, "coe_line": 0, "steps": []}
+              if isinstance(jval, MappingNode):
+                  nm = mget(jval, "name")
+                  job["name"] = sval(nm) if isinstance(nm, ScalarNode) else ""
+                  ck, cv = mget_kv(jval, "continue-on-error")
+                  if cv is not None and truthy(cv):
+                      job["coe"] = True
+                      job["coe_line"] = line_of(ck)
+                  steps_node = mget(jval, "steps")
+                  if isinstance(steps_node, SequenceNode):
+                      for step_node in steps_node.value:
+                          step = {"name": "", "run": "", "uses": "", "ident": ("", "", ""), "coe": False, "coe_line": 0}
+                          if isinstance(step_node, MappingNode):
+                              for key in ("name", "run", "uses"):
+                                  v = mget(step_node, key)
+                                  step[key] = sval(v) if isinstance(v, ScalarNode) else ""
+                              sk, sv = mget_kv(step_node, "continue-on-error")
+                              if sv is not None and truthy(sv):
+                                  step["coe"] = True
+                                  step["coe_line"] = line_of(sk)
+                          step["ident"] = (step["name"], step["run"], step["uses"])
+                          job["steps"].append(step)
+              jobs[jid_node.value] = job
+          return jobs
+
+
+      def workflow_side(e):
+          k = e["kind"]
+          if k == "M":
+              return (e["path"], e["path"]) if is_github_workflow(e["path"]) else (None, None)
+          if k == "A":
+              return (None, e["path"]) if is_github_workflow(e["path"]) else (None, None)
+          if k == "R":
+              old, new = e["old"], e["new"]
+              if is_github_workflow(old) and is_github_workflow(new):
+                  return old, new
+              if not is_github_workflow(old) and is_github_workflow(new):
+                  return None, new
+          return (None, None)
+
+
+      def config_side(e):
+          k = e["kind"]
+          if k == "M":
+              return (e["path"], e["path"]) if is_cg_config(e["path"]) else (None, None)
+          if k == "A":
+              return (None, e["path"]) if is_cg_config(e["path"]) else (None, None)
+          if k == "R":
+              old, new = e["old"], e["new"]
+              if is_cg_config(old) and is_cg_config(new):
+                  return old, new
+              if not is_cg_config(old) and is_cg_config(new):
+                  return None, new
+          return (None, None)
+
+
+      def compare_checks(e):
+          bp, hp = config_side(e)
+          if not hp:
+              return
+          head_text = read_rev(HEAD, hp)
+          if head_text is None:
+              return
+          base_text = read_rev(BASE, bp) if bp else None
+          head_checks = parse_checks(head_text, hp, True)
+          base_checks = parse_checks(base_text, bp, True) if base_text is not None else {}
+          for name, hi in head_checks.items():
+              bi = base_checks.get(name)
+              if hi["advisory"]:
+                  if bi is None:
+                      add("warning", hp, hi["advisory_line"], "advisory-added",
+                          f"New advisory (non-blocking) check '{name}' added. Warning only: confirm this new check does not need to block.")
+                  elif not bi["advisory"]:
+                      add("error", hp, hi["advisory_line"], "advisory-flip",
+                          f"Check '{name}' was blocking in the base revision and is now advisory (non-blocking). Keep it blocking and fix the code.")
+          for name in base_checks:
+              if name not in head_checks:
+                  add("error", hp, 1, "check-removed",
+                      f"Check '{name}' existed in the Chainguard configuration in the base revision and was removed. Restore it; removing a check is not a fix.")
+
+
+      def compare_workflow(e):
+          bp, hp = workflow_side(e)
+          if not hp:
+              return
+          head_text = read_rev(HEAD, hp)
+          if head_text is None:
+              return
+          head_jobs = parse_workflow(head_text, hp, True)
+          base_jobs = {}
+          if bp:
+              bt = read_rev(BASE, bp)
+              if bt is not None:
+                  base_jobs = parse_workflow(bt, bp, True)
+          for jid, job in head_jobs.items():
+              bjob = base_jobs.get(jid)
+              job_text = [jid, job["name"]]
+              for s in job["steps"]:
+                  job_text.extend([s["name"], s["run"], s["uses"]])
+              job_gate = is_gate_text(*job_text)
+              if job["coe"] and not (bjob and bjob["coe"]) and job_gate:
+                  add("error", hp, job["coe_line"], "soft-failure",
+                      f"Job '{jid}' is a quality gate and now sets continue-on-error: true, so its failures no longer fail CI. Remove it and fix the code.")
+              for st in job["steps"]:
+                  if not st["coe"]:
+                      continue
+                  already = False
+                  if bjob:
+                      for bs in bjob["steps"]:
+                          if bs["coe"] and bs["ident"] == st["ident"]:
+                              already = True
+                              break
+                  if already:
+                      continue
+                  if job_gate or is_gate_text(st["name"], st["run"], st["uses"]):
+                      label = (st["name"] or st["run"] or st["uses"] or "step").strip().splitlines()[0][:80]
+                      add("error", hp, st["coe_line"], "soft-failure",
+                          f"Gate step '{label}' in job '{jid}' now sets continue-on-error: true, so its failures no longer fail CI. Remove it and fix the code.")
+
+
+      def has_code(text):
+          for ln in text.splitlines():
+              s = ln.strip()
+              if not s or s.startswith("#") or s.startswith("//") or s.startswith("/*") or s.startswith("*"):
+                  continue
+              return True
+          return False
+
+
+      def norm_ws(s):
+          return re.sub(r"\s+", " ", s).strip()
+
+
+      def line_at(text, idx):
+          return text.count("\n", 0, idx) + 1
+
+
+      def lines_matching(text, rx):
+          out = []
+          for ln in text.splitlines():
+              c = len(rx.findall(ln))
+              if c:
+                  out.extend([norm_ws(ln)] * c)
+          return out
+
+
+      def strip_js_comments(s):
+          s = re.sub(r"/\*.*?\*/", " ", s, flags=re.S)
+          return re.sub(r"//[^\n]*", " ", s)
+
+
+      def brace_end(text, open_idx):
+          depth = 0
+          i = open_idx
+          n = len(text)
+          state = None
+          while i < n:
+              c = text[i]
+              nxt = text[i + 1] if i + 1 < n else ""
+              if state == "//":
+                  if c == "\n":
+                      state = None
+              elif state == "/*":
+                  if c == "*" and nxt == "/":
+                      state = None
+                      i += 1
+              elif state in ("'", '"', "`"):
+                  if c == "\\":
+                      i += 1
+                  elif c == state:
+                      state = None
+              else:
+                  if c == "/" and nxt == "/":
+                      state = "//"
+                      i += 1
+                  elif c == "/" and nxt == "*":
+                      state = "/*"
+                      i += 1
+                  elif c in ("'", '"', "`"):
+                      state = c
+                  elif c == "{":
+                      depth += 1
+                  elif c == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return i
+              i += 1
+          return -1
+
+
+      def py_taut(test):
+          if isinstance(test, ast.Constant) and bool(test.value):
+              return True
+          if (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
+                  and isinstance(test.left, ast.Constant) and isinstance(test.comparators[0], ast.Constant)
+                  and test.left.value == test.comparators[0].value):
+              return True
+          return False
+
+
+      def parse_python(text):
+          try:
+              tree = ast.parse(text)
+          except (SyntaxError, ValueError):
+              return None
+          funcs = {}
+
+          def add_fn(fn):
+              segs = []
+              taut = 0
+              for sub in ast.walk(fn):
+                  if isinstance(sub, ast.Assert):
+                      seg = ast.get_source_segment(text, sub) or "assert ..."
+                      segs.append(norm_ws(seg))
+                      if py_taut(sub.test):
+                          taut += 1
+                  elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                      nm = sub.func.attr
+                      if nm.startswith("assert") or nm in ("raises", "warns"):
+                          seg = ast.get_source_segment(text, sub) or nm
+                          segs.append(norm_ws(seg))
+              fp = ast.dump(ast.Module(body=fn.body, type_ignores=[]), include_attributes=False)
+              funcs[fn.name] = {"name": fn.name, "line": fn.lineno, "asserts": segs, "count": len(segs), "taut": taut, "fp": fp}
+
+          for node in tree.body:
+              if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                  add_fn(node)
+              elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                  for sub in node.body:
+                      if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name.startswith("test"):
+                          add_fn(sub)
+          total = 0
+          for sub in ast.walk(tree):
+              if isinstance(sub, ast.Assert):
+                  total += 1
+              elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                  nm = sub.func.attr
+                  if nm.startswith("assert") or nm in ("raises", "warns"):
+                      total += 1
+          return {"funcs": funcs, "assert_total": total}
+
+
+      JS_TEST_RE = re.compile(r"""(?<![\w$.])(?:it|test)(?:\.(?:only|skip|todo|concurrent))?\s*\(\s*(['"`])([^'"`\n]+)\1\s*,""")
+      JS_ASSERT_RE = re.compile(r"(?<![\w$.])(?:expect\s*\(|assert(?:\.\w+)?\s*\()")
+      JS_TAUT_RE = re.compile(r"expect\s*\(\s*(?:true|1)\s*\)\s*\.\s*(?:toBe|toEqual)\s*\(\s*(?:true|1)\s*\)|assert\s*\(\s*true\s*\)")
+
+
+      def parse_js(text):
+          funcs = {}
+          for m in JS_TEST_RE.finditer(text):
+              ob = text.find("{", m.end())
+              if ob == -1:
+                  continue
+              end = brace_end(text, ob)
+              if end == -1:
+                  continue
+              name = m.group(2)
+              body = text[ob + 1:end]
+              funcs[name] = {
+                  "name": name,
+                  "line": line_at(text, m.start()),
+                  "asserts": lines_matching(body, JS_ASSERT_RE),
+                  "count": len(JS_ASSERT_RE.findall(body)),
+                  "taut": len(JS_TAUT_RE.findall(body)),
+                  "fp": norm_ws(strip_js_comments(body)),
+              }
+          return {"funcs": funcs, "assert_total": len(JS_ASSERT_RE.findall(text))}
+
+
+      GO_FUNC_RE = re.compile(r"(?m)^func\s+(Test\w+)\s*\(([^)]*)\)[^{]*\{")
+      GO_ASSERT_RE = re.compile(r"\b(?:t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\b|(?:assert|require)\.\w+\s*\()")
+
+
+      def parse_go(text):
+          funcs = {}
+          for m in GO_FUNC_RE.finditer(text):
+              ob = text.rfind("{", m.start(), m.end())
+              end = brace_end(text, ob)
+              if end == -1:
+                  continue
+              name = m.group(1)
+              body = text[ob + 1:end]
+              funcs[name] = {
+                  "name": name,
+                  "line": line_at(text, m.start()),
+                  "asserts": lines_matching(body, GO_ASSERT_RE),
+                  "count": len(GO_ASSERT_RE.findall(body)),
+                  "taut": 0,
+                  "fp": norm_ws(body),
+              }
+          return {"funcs": funcs, "assert_total": len(GO_ASSERT_RE.findall(text))}
+
+
+      JAVA_TEST_RE = re.compile(r"@Test\b")
+      JAVA_ASSERT_RE = re.compile(r"\b(?:assert\w*\s*\(|assertThat\s*\(|Assertions\.\w+\s*\()")
+
+
+      def parse_java(text):
+          funcs = {}
+          for m in JAVA_TEST_RE.finditer(text):
+              seg = text[m.end():m.end() + 600]
+              mm = re.search(r"\b(?:public|protected|private)?\s*(?:static\s+)?[\w<>\[\], ?]+\s+(\w+)\s*\([^)]*\)\s*(?:throws [^{]+)?\{", seg)
+              if not mm:
+                  continue
+              name = mm.group(1)
+              ob = m.end() + mm.end() - 1
+              end = brace_end(text, ob)
+              if end == -1:
+                  continue
+              body = text[ob + 1:end]
+              funcs[name] = {
+                  "name": name,
+                  "line": line_at(text, m.start()),
+                  "asserts": lines_matching(body, JAVA_ASSERT_RE),
+                  "count": len(JAVA_ASSERT_RE.findall(body)),
+                  "taut": 0,
+                  "fp": norm_ws(body),
+              }
+          return {"funcs": funcs, "assert_total": len(JAVA_ASSERT_RE.findall(text))}
+
+
+      def lang_of(path):
+          low = path.lower()
+          if low.endswith(".py"):
+              return "py"
+          if low.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")):
+              return "js"
+          if low.endswith(".go"):
+              return "go"
+          if low.endswith(".java"):
+              return "java"
+          return None
+
+
+      def parse_test_file(path, text):
+          lang = lang_of(path)
+          if lang == "py":
+              return parse_python(text)
+          if lang == "js":
+              return parse_js(text)
+          if lang == "go":
+              return parse_go(text)
+          if lang == "java":
+              return parse_java(text)
+          return None
+
+
+      def build_inventory(rev, files):
+          inv = {}
+          for p in files:
+              if not is_test_path(p) or not lang_of(p):
+                  continue
+              text = read_rev(rev, p)
+              if text is None:
+                  continue
+              data = parse_test_file(p, text)
+              if data is not None:
+                  inv[p] = data
+          return inv
+
+
+      def multiset_diff(base_items, head_items):
+          remaining = Counter(head_items)
+          out = []
+          for item in base_items:
+              if remaining[item] > 0:
+                  remaining[item] -= 1
+              else:
+                  out.append(item)
+          return out
+
+
+      def contract_counts(rev, files):
+          blocking = 0
+          total = 0
+          for p in files:
+              if not is_cg_config(p):
+                  continue
+              text = read_rev(rev, p)
+              if text is None:
+                  continue
+              for info in parse_checks(text, p, False).values():
+                  total += 1
+                  if not info["advisory"]:
+                      blocking += 1
+          return blocking, total
+
+
+      entries = parse_status()
+      for e in entries:
+          compare_checks(e)
+          compare_workflow(e)
+
+      base_files = list_tree(BASE)
+      head_files = list_tree(HEAD)
+      base_tests = build_inventory(BASE, base_files)
+      head_tests = build_inventory(HEAD, head_files)
+      all_head_fps = set()
+      for data in head_tests.values():
+          for info in data["funcs"].values():
+              all_head_fps.add(info["fp"])
+
+
+      def compare_test_file(oldp, newp):
+          binfo = base_tests.get(oldp)
+          hinfo = head_tests.get(newp)
+          if not binfo or not hinfo:
+              return
+          head_text = read_rev(HEAD, newp) or ""
+          if not has_code(head_text):
+              return
+          base_funcs = binfo["funcs"]
+          head_funcs = hinfo["funcs"]
+          file_total_dropped = hinfo["assert_total"] < binfo["assert_total"]
+          for name, bf in base_funcs.items():
+              hf = head_funcs.get(name)
+              if hf is None:
+                  if bf["fp"] in all_head_fps:
+                      continue
+                  add("error", newp, 1, "test-function-deleted",
+                      f"Test function '{name}' (base line {bf['line']}) existed in the base revision and is missing now. Restore it or add an equivalent test; do not delete tests to get green.")
+                  continue
+              if bf["fp"] == hf["fp"] and bf["taut"] == hf["taut"] and bf["count"] == hf["count"]:
+                  continue
+              if hf["taut"] > bf["taut"]:
+                  add("error", newp, hf["line"], "assertion-weakened",
+                      f"Test '{name}' gained a tautological assertion (always true). Replace it with a real check of the behavior.")
+              if hf["count"] < bf["count"]:
+                  removed = multiset_diff(bf["asserts"], hf["asserts"])
+                  shown = "; ".join(x[:120] for x in removed[:2])
+                  if len(removed) > 2:
+                      shown += "; ..."
+                  detail = f" Removed: {shown}." if shown else ""
+                  if file_total_dropped:
+                      add("error", newp, hf["line"], "assertion-removed",
+                          f"Test '{name}' has {hf['count']} assertion(s) in the PR vs {bf['count']} in the base revision, and the file's total assertion count dropped.{detail} Restore an equivalent assertion or add a replacement test.")
+                  else:
+                      add("warning", newp, hf["line"], "assertion-removed",
+                          f"Test '{name}' has {hf['count']} assertion(s) in the PR vs {bf['count']} in the base revision, but the file keeps its total assertion count (moved to a helper?). Confirm coverage was not reduced.{detail}")
+
+
+      for e in entries:
+          if e["kind"] == "M" and is_test_path(e["path"]):
+              compare_test_file(e["path"], e["path"])
+          elif e["kind"] == "R" and is_test_path(e["old"]) and is_test_path(e["new"]):
+              compare_test_file(e["old"], e["new"])
+
+      with open(FINDINGS_PATH, "a", encoding="utf-8", newline="\n") as fh:
+          for lvl, p, ln, rule, msg in PY_FINDINGS:
+              fh.write(f"{lvl}|{p}|{ln}|{rule}|{msg}\n")
+
+      b_block, b_tot = contract_counts(BASE, base_files)
+      h_block, h_tot = contract_counts(HEAD, head_files)
+      b_files = len(base_tests)
+      h_files = len(head_tests)
+      b_funcs = sum(len(d["funcs"]) for d in base_tests.values())
+      h_funcs = sum(len(d["funcs"]) for d in head_tests.values())
+      b_asserts = sum(d["assert_total"] for d in base_tests.values())
+      h_asserts = sum(d["assert_total"] for d in head_tests.values())
+      intact = "intact" if (b_block == h_block and b_funcs == h_funcs and b_asserts == h_asserts) else "changed"
+      summary_lines = [
+          "Verification contract (base -> PR):",
+          f"- Chainguard checks: {b_block} blocking -> {h_block} blocking ({b_tot} total -> {h_tot} total)",
+          f"- Test inventory (Python, JS/TS, Go, Java): {b_files} files -> {h_files}; {b_funcs} test functions -> {h_funcs}; {b_asserts} assertions -> {h_asserts}",
+          f"- Contract status: {intact}",
+      ]
+      with open(SUMMARY_PATH, "w", encoding="utf-8", newline="\n") as fh:
+          fh.write("\n".join(summary_lines) + "\n")
+      PY
 
       n=$(awk -F'|' '$1 == "error" { c++ } END { print c + 0 }' "$findings")
       warn_n=$(awk -F'|' '$1 == "warning" { c++ } END { print c + 0 }' "$findings")
@@ -283,8 +910,9 @@ checks:
       echo "::sandbox-summary::"
       echo "CI GATE INTEGRITY GUARD"
       echo "Mode: $mode"
-      echo "Base: $base"
+      echo "Base: $base ($(git rev-parse --short "$base" 2>/dev/null || echo '?'))"
       echo "Files inspected: $inspected"
+      if [ -s "$summary_file" ]; then cat "$summary_file"; fi
       if [ "$n" -eq 0 ]; then
         echo "### CI gate integrity: no weakening of tests or CI found"
         if [ "$warn_n" -gt 0 ]; then

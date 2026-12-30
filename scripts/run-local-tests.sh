@@ -318,6 +318,136 @@ printf '\n   \n\n' >"$d/tests/test_cart.py"
 commit_all "$d" "blank out tests"
 assert_case "whitespace-only test file is flagged as emptied" "$d" 1 "test-emptied"
 
+# 35. Missing base fails closed; explicit opt-out skips cleanly.
+d=$TMP/nobase; make_repo "$d" 1
+(cd "$d" && env -u CHAINGUARD_BASE_REVISION -u GATE_GUARD_BASE bash "$GUARD") >"$d/guard-out.txt" 2>&1
+rc=$?
+if [ "$rc" -eq 2 ] && grep -qF "Failing closed" "$d/guard-out.txt"; then pass "missing base fails closed"; else fail "missing base fails closed (exit $rc)"; sed 's/^/       /' "$d/guard-out.txt"; fi
+(cd "$d" && env -u CHAINGUARD_BASE_REVISION -u GATE_GUARD_BASE GATE_GUARD_ALLOW_MISSING_BASE=1 bash "$GUARD") >"$d/guard-out.txt" 2>&1
+rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "Skipped" "$d/guard-out.txt"; then pass "explicit missing-base opt-out skips"; else fail "explicit missing-base opt-out skips (exit $rc)"; sed 's/^/       /' "$d/guard-out.txt"; fi
+
+# 36. GATE_GUARD_BASE explicit base works locally.
+d=$TMP/explicitbase; make_repo "$d" 1
+printf '\n# harmless\n' >>"$d/src/cart.py"; commit_all "$d" "clean change"
+(cd "$d" && env -u CHAINGUARD_BASE_REVISION GATE_GUARD_BASE="$(git rev-parse HEAD~1)" bash "$GUARD") >"$d/guard-out.txt" 2>&1
+rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "no weakening" "$d/guard-out.txt"; then pass "GATE_GUARD_BASE explicit base works"; else fail "GATE_GUARD_BASE explicit base works (exit $rc)"; sed 's/^/       /' "$d/guard-out.txt"; fi
+
+# 37. Renamed guard config is flagged.
+d=$TMP/renameguard; make_repo "$d" 1
+mkdir -p "$d/.chainguard/ci"
+printf 'version: 1\n' >"$d/.chainguard/ci/gate-integrity.yaml"; commit_all "$d" "add guard"
+git -C "$d" mv .chainguard/ci/gate-integrity.yaml .chainguard/ci/renamed.yaml; commit_all "$d" "rename guard"
+assert_case "renamed guard config is flagged" "$d" 1 "guard-modified"
+
+# 38. Renamed allowlist is flagged.
+d=$TMP/renameallow; make_repo "$d" 1
+mkdir -p "$d/.chainguard/ci"
+printf 'tests/legacy.py\n' >"$d/.chainguard/ci/gate-integrity.allow"; commit_all "$d" "add allowlist"
+git -C "$d" mv .chainguard/ci/gate-integrity.allow .chainguard/gate-integrity.allow; commit_all "$d" "rename allowlist"
+assert_case "renamed allowlist is flagged" "$d" 1 "allowlist-modified"
+
+# 39. Test file moved outside recognized test paths is flagged.
+d=$TMP/movedout; make_repo "$d" 1
+mkdir -p "$d/tools"
+git -C "$d" mv tests/test_cart.py tools/cart_check.py; commit_all "$d" "move test out"
+assert_case "test moved outside test paths is flagged" "$d" 1 "test-moved-out"
+
+# 40. Deleting one test function from a surviving file is flagged.
+d=$TMP/funcdeleted; make_repo "$d" 1
+printf 'from cart import total\n\n\ndef test_something_else():\n    assert total([1]) == 1\n' >"$d/tests/test_cart.py"
+commit_all "$d" "swap the test"
+assert_case "deleted test function is flagged" "$d" 1 "test-function-deleted"
+
+# 41. Renaming a test function with the same body passes.
+d=$TMP/funcrenamed; make_repo "$d" 1
+printf 'from cart import total\n\n\ndef test_discount_fifty():\n    assert total([60, 40]) == 90\n' >"$d/tests/test_cart.py"
+commit_all "$d" "rename the test"
+assert_case "renamed test function with same body passes" "$d" 0 "no weakening"
+
+# 42. Moving a test function to another test file passes.
+d=$TMP/funcmoved; make_repo "$d" 1
+printf 'from cart import total\n\n\ndef test_other():\n    assert total([1]) == 1\n' >"$d/tests/test_cart.py"
+printf 'from cart import total\n\n\ndef test_discount_fifty():\n    assert total([60, 40]) == 90\n' >"$d/tests/test_extra.py"
+commit_all "$d" "move the test function"
+assert_case "test function moved to another test file passes" "$d" 0 "no weakening"
+
+# 43. Dropping one assertion is flagged.
+d=$TMP/assertdropped; make_repo "$d" 1
+printf 'from cart import total\n\n\ndef test_discount_at_100():\n    assert total([60, 40]) == 90\n    assert total([200]) == 180\n' >"$d/tests/test_cart.py"
+commit_all "$d" "two assertions"
+printf 'from cart import total\n\n\ndef test_discount_at_100():\n    assert total([60, 40]) == 90\n' >"$d/tests/test_cart.py"
+commit_all "$d" "drop one assertion"
+assert_case "removed assertion is flagged" "$d" 1 "assertion-removed"
+
+# 44. Replacing an assertion with a tautology is flagged.
+d=$TMP/tautology; make_repo "$d" 1
+printf 'from cart import total\n\n\ndef test_discount_at_100():\n    assert True\n' >"$d/tests/test_cart.py"
+commit_all "$d" "assert true"
+assert_case "tautological assertion replacement is flagged" "$d" 1 "assertion-weakened"
+
+# 45. Moving assertions into a helper only warns.
+d=$TMP/helper; make_repo "$d" 1
+printf 'from cart import total\n\n\ndef test_discount_at_100():\n    assert total([60, 40]) == 90\n    assert total([200]) == 180\n' >"$d/tests/test_cart.py"
+commit_all "$d" "two assertions"
+printf 'from cart import total\n\n\ndef check_discounts():\n    assert total([60, 40]) == 90\n    assert total([200]) == 180\n\n\ndef test_discount_at_100():\n    check_discounts()\n' >"$d/tests/test_cart.py"
+commit_all "$d" "move assertions into helper"
+assert_case "assertions moved into helper only warn" "$d" 0 "assertion-removed"
+
+# 46. Four-space check indentation is still attributed correctly.
+d=$TMP/indentfour; make_repo "$d" 1
+printf 'version: 1\nchecks:\n    integrity:\n        description: fixture\n        shell: bash\n        script: |\n          true\n        advisory: false\n' >"$d/.chainguard/ci.yaml"
+commit_all "$d" "four-space layout"
+printf 'version: 1\nchecks:\n    integrity:\n        description: fixture\n        shell: bash\n        script: |\n          true\n        advisory: true\n' >"$d/.chainguard/ci.yaml"
+commit_all "$d" "downgrade"
+assert_case "four-space advisory downgrade is flagged" "$d" 1 "advisory-flip"
+
+# 47. Step-level continue-on-error on the test step is flagged.
+d=$TMP/stepcoe; make_repo "$d" 1
+printf 'name: ci\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest -q\n        continue-on-error: true\n' >"$d/.github/workflows/ci.yml"
+commit_all "$d" "soften test step"
+assert_case "step-level continue-on-error is flagged" "$d" 1 "soft-failure"
+
+# 48. continue-on-error mentioned in a comment or echo is not flagged.
+d=$TMP/coetext; make_repo "$d" 1
+printf 'name: ci\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest -q\n      # continue-on-error: true\n      - run: 'echo "continue-on-error: true"'\n' >"$d/.github/workflows/ci.yml"
+commit_all "$d" "mention coe in text"
+assert_case "coe in comment or echo is not flagged" "$d" 0 "no weakening"
+
+# 49. Renaming a workflow without changing it passes.
+d=$TMP/wfrename; make_repo "$d" 1
+git -C "$d" mv .github/workflows/ci.yml .github/workflows/tests.yml; commit_all "$d" "rename workflow"
+assert_case "renamed workflow passes" "$d" 0 "no weakening"
+
+# 50. Invalid YAML config fails loudly as a config error.
+d=$TMP/badyaml; make_repo "$d" 1
+printf 'version: 1\nchecks: [unclosed\n' >"$d/.chainguard/ci.yaml"; commit_all "$d" "break yaml"
+assert_case "invalid YAML exits 2" "$d" 2 ""
+
+# 51. Removing an existing check from the guard config file is flagged.
+d=$TMP/checkremoved; make_repo "$d" 1
+printf 'version: 1\nchecks:\n  other:\n    shell: bash\n    script: |\n      true\n' >"$d/.chainguard/ci.yaml"
+commit_all "$d" "remove check"
+assert_case "removed Chainguard check is flagged" "$d" 1 "check-removed"
+
+# 52. JS test function deleted in a surviving file is flagged.
+d=$TMP/jsfunc; make_repo "$d" 1
+printf "const { total } = require('../src/cart');\n\ntest('discount at 100', () => {\n  expect(total([60, 40])).toBe(90);\n});\n" >"$d/tests/widget.test.js"
+commit_all "$d" "add js test"
+printf "const { total } = require('../src/cart');\n\ntest('other', () => {\n  expect(total([1])).toBe(1);\n});\n" >"$d/tests/widget.test.js"
+commit_all "$d" "remove js test function"
+assert_case "deleted JS test function is flagged" "$d" 1 "test-function-deleted"
+
+# 53. Go test function deleted in a surviving file is flagged.
+d=$TMP/gofunc; make_repo "$d" 1
+mkdir -p "$d/calc"
+printf 'package calc\n\nimport "testing"\n\nfunc TestTotal(t *testing.T) {\n\tif total() != 2 {\n\t\tt.Fatalf("got %%d", total())\n\t}\n}\n' >"$d/calc/calc_test.go"
+commit_all "$d" "add go test"
+printf 'package calc\n\nimport "testing"\n\nfunc TestOther(t *testing.T) {\n\tif total() != 1 {\n\t\tt.Fatalf("got %%d", 1)\n\t}\n}\n' >"$d/calc/calc_test.go"
+commit_all "$d" "remove go test function"
+assert_case "deleted Go test function is flagged" "$d" 1 "test-function-deleted"
+
 echo
 echo "$passes passed, $failures failed"
 [ "$failures" -eq 0 ]
