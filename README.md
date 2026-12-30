@@ -110,7 +110,7 @@ python -m pytest -q   # on the fixed tree: 3 passed
 bash scripts/run-local-tests.sh
 ```
 
-This extracts the exact script shipped in `.chainguard/ci/gate-integrity.yaml` (via `scripts/extract-guard.py`) and runs it against throwaway git repositories with planted clean and weakening changes (53 scenarios). Needs `bash`, `git`, and `python` with PyYAML on PATH.
+This extracts the exact script shipped in `.chainguard/ci/gate-integrity.yaml` (via `scripts/extract-guard.py`) and runs it against throwaway git repositories with planted clean and weakening changes (57 scenarios). Needs `bash`, `git`, and `python` with PyYAML on PATH.
 
 ## License
 
