@@ -1,0 +1,19 @@
+# Temporary probe: confirm the Wolfi Python + PyYAML packages exist in a Check.
+version: 1
+environment:
+  packages: [bash, python-3.13, py3.13-pyyaml]
+
+checks:
+  python-probe:
+    description: Print the Python and PyYAML versions available in the sandbox.
+    shell: bash
+    script: |
+      set -euo pipefail
+      python3 - <<'PY'
+      import sys
+      import yaml
+      print("python", sys.version.split()[0])
+      print("pyyaml", yaml.__version__)
+      print("probe ok")
+      PY
+    timeout: 2m
